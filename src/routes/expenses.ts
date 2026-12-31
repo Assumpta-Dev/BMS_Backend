@@ -22,7 +22,7 @@ const REQUISITION_ROLES = new Set(['SALES', 'KITCHEN', 'STORE_MANAGER']);
 
 r.get('/', h(async (req, res) => {
   const u = req.user!;
-  const { from, to, status, department } = req.query as Record<string, string>;
+  const { from, to, status, department, depts, excludeDepts } = req.query as Record<string, string>;
   const params: any[] = [u.businessId];
   const filters: string[] = [];
 
@@ -30,10 +30,12 @@ r.get('/', h(async (req, res) => {
     params.push(u.id);
     filters.push(`e.created_by = $${params.length}`);
   }
-  if (from)       { params.push(from);       filters.push(`e.expense_date >= $${params.length}`); }
-  if (to)         { params.push(to);         filters.push(`e.expense_date <= $${params.length}`); }
-  if (status)     { params.push(status);     filters.push(`e.status = $${params.length}`); }
-  if (department) { params.push(department); filters.push(`e.department = $${params.length}`); }
+  if (from)         { params.push(from);       filters.push(`e.expense_date >= $${params.length}`); }
+  if (to)           { params.push(to);         filters.push(`e.expense_date <= $${params.length}`); }
+  if (status)       { params.push(status);     filters.push(`e.status = $${params.length}`); }
+  if (department)   { params.push(department); filters.push(`e.department = $${params.length}`); }
+  if (depts)        { filters.push(`e.department = ANY(ARRAY[${depts.split(',').map(d => `'${d.trim()}'`).join(',')}])`); }
+  if (excludeDepts) { filters.push(`e.department != ALL(ARRAY[${excludeDepts.split(',').map(d => `'${d.trim()}'`).join(',')}])`); }
 
   const where = filters.length ? 'and ' + filters.join(' and ') : '';
 
@@ -161,7 +163,7 @@ r.post('/', h(async (req, res) => {
   }
 }));
 
-r.patch('/:id/approve', allow('MANAGER'), h(async (req, res) => {
+r.patch('/:id/approve', allow('MANAGER', 'RECEPTION'), h(async (req, res) => {
   const u = req.user!;
   await tx(async (c) => {
     const { rows, rowCount } = await c.query(

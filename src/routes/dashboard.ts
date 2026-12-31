@@ -97,16 +97,18 @@ r.get('/', h(async (req, res) => {
     const resStat2 = (await q(`
       select
         count(*) filter (where status='PENDING')::int as pending,
-        count(*) filter (where status='APPROVED' and fully_paid_at is null)::int as unpaid,
+        count(*) filter (where status <> 'CANCELLED' and (advance_paid + remaining_paid) < total)::int as unpaid,
         count(*)::int as total
-      from reservation_orders where business_id=$1`, [b])).rows[0];
+      from reservation_orders where business_id=$1 and order_type='RESERVATION'`, [b])).rows[0];
     const recentBookings = (await q(`
       select id, guest_name, room, check_in::text, check_out::text, status, amount::float as amount
       from bookings where business_id=$1 order by created_at desc limit 6`, [b])).rows;
     const recentReservations = (await q(`
       select ro.id, ro.number, ro.guest_name, ro.reservation_date::text, ro.activity, ro.status,
              ro.total::float as total, ro.advance_paid::float as advance_paid
-      from reservation_orders ro where ro.business_id=$1 order by ro.created_at desc limit 6`, [b])).rows;
+      from reservation_orders ro
+      where ro.business_id=$1 and ro.order_type='RESERVATION'
+      order by ro.created_at desc limit 6`, [b])).rows;
     return res.json({
       stats: [
         { label: 'Arrivals today',    value: bk.arrivals_today },
@@ -123,54 +125,55 @@ r.get('/', h(async (req, res) => {
     });
   }
 
-  // ── SALES / MANAGER — order-based stats ──────────────────────────────────────
-  const mine = u.role !== 'MANAGER';
-  const p = mine ? [b, u.id] : [b];
-  const paidBy = mine ? 'and paid_by=$2' : '';
-  const createdBy = mine ? 'and created_by=$2' : '';
-
+  // ── SALES / MANAGER — business-wide order stats (matches Orders tab) ─────────
   const today = (await q(`select coalesce(sum(total),0)::float as total, count(*)::int as count
-    from orders where business_id=$1 and status='PAID' and ${TODAY('paid_at')} ${paidBy}`, p)).rows[0];
-  const pending = (await q(`select count(*)::int as n from orders where business_id=$1 and status='PENDING' ${createdBy}`, p)).rows[0].n;
-  const allTime = (await q(`select coalesce(sum(total),0)::float as total, count(*)::int as count
-    from orders where business_id=$1 and status='PAID' ${paidBy}`, p)).rows[0];
-  const byMethod = (await q(`select payment_method as method, count(*)::int as count, sum(total)::float as total
-    from orders where business_id=$1 and status='PAID' and ${TODAY('paid_at')} ${paidBy} group by 1 order by 3 desc`, p)).rows;
+    from orders where business_id=$1 and status='PAID' and ${TODAY('paid_at')}`, [b])).rows[0];
+  const pending = (await q(`select count(*)::int as n from orders where business_id=$1 and status='PENDING'`, [b])).rows[0].n;
+  const allTime = (await q(`select
+      coalesce(sum(case when status='PAID' then total else amount_paid end) filter (where status <> 'CANCELLED'),0)::float as total,
+      count(*) filter (where status='PAID')::int as count
+    from orders where business_id=$1`, [b])).rows[0];
+  let byMethod = (await q(`select payment_method as method, count(*)::int as count, sum(total)::float as total
+    from orders where business_id=$1 and status='PAID' and ${TODAY('paid_at')} and payment_method is not null
+    group by 1 order by 3 desc`, [b])).rows;
   const recent = (await q(`select id,number,customer,status,total::float as total,
             ${fmt('created_at')} as created_at
-    from orders where business_id=$1 and status='PAID' ${mine ? 'and (created_by=$2 or paid_by=$2)' : ''}
-    order by created_at desc limit 10`, p)).rows;
+    from orders where business_id=$1 and status <> 'CANCELLED'
+    order by created_at desc limit 10`, [b])).rows;
 
-  // Captain orders for SALES — their own, any status except CANCELLED
+  // Captain orders — business-wide (matches Orders -> Captain Orders tab)
   let recentCaptainOrders: any[] = [];
-  let captainStats = { pending: 0, approved: 0, total: 0 };
+  let captainStats = { pending: 0, approved: 0, total: 0, revenue: 0, paid: 0 };
   if (u.role === 'SALES') {
     recentCaptainOrders = (await q(`
       select id, number, guest_name, reservation_date::text, activity, status,
              total::float as total, ${fmt('created_at')} as created_at
       from reservation_orders
-      where business_id=$1 and created_by=$2 and order_type='CAPTAIN'
-      order by created_at desc limit 8`, [b, u.id])).rows;
+      where business_id=$1 and order_type='CAPTAIN'
+      order by created_at desc limit 8`, [b])).rows;
     const cs = (await q(`
       select
         count(*) filter (where status='PENDING')::int as pending,
-        count(*) filter (where status='APPROVED')::int as approved,
-        count(*)::int as total
+        count(*) filter (where status in ('APPROVED','CONFIRMED'))::int as approved,
+        count(*)::int as total,
+        coalesce(sum(total) filter (where status <> 'CANCELLED'),0)::float as revenue,
+        coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) filter (where status <> 'CANCELLED'),0)::float as paid
       from reservation_orders
-      where business_id=$1 and created_by=$2 and order_type='CAPTAIN'`, [b, u.id])).rows[0];
+      where business_id=$1 and order_type='CAPTAIN'`, [b])).rows[0];
     captainStats = cs;
   }
 
   const stats: any[] = [
-    { label: mine ? 'My sales today' : 'Revenue today', value: today.total, money: true },
-    { label: 'All-time revenue', value: allTime.total, money: true },
+    { label: 'Sales today', value: today.total, money: true },
+    { label: 'All-time bar revenue', value: allTime.total + captainStats.paid, money: true },
     { label: 'Paid orders today', value: today.count },
-    { label: 'Total orders', value: allTime.count },
+    { label: 'Total paid orders', value: allTime.count },
     { label: 'Pending orders', value: pending },
     ...(u.role === 'SALES' ? [
       { label: 'Captain orders', value: captainStats.total },
       { label: 'Pending captain', value: captainStats.pending },
       { label: 'Approved captain', value: captainStats.approved },
+      { label: 'Captain orders value', value: captainStats.revenue, money: true },
     ] : []),
   ];
 
@@ -180,6 +183,8 @@ r.get('/', h(async (req, res) => {
   let recentReservations: any[] = [];
   let bookingStats: any = {};
   let topItems: any[] = [];
+  let recentExpenses: any[] = [];
+  let recentRequisitions: any[] = [];
 
   if (u.role === 'MANAGER') {
     revenueChart = (await q(`
@@ -190,17 +195,45 @@ r.get('/', h(async (req, res) => {
           and paid_at >= now() - interval '30 days'
         group by 1
         union all
-        select (checked_out_at ${TZ})::date as day, sum(amount) as revenue, count(*) as orders
-        from bookings where business_id=$1 and status='CHECKED_OUT'
-          and checked_out_at >= now() - interval '30 days'
+        select (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date as day, sum(amount) as revenue, count(*) as orders
+        from bookings where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
+          and coalesce(checked_out_at, checked_in_at, created_at) >= now() - interval '30 days'
+        group by 1
+        union all
+        select (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date as day,
+               sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) as revenue,
+               count(*) as orders
+        from reservation_orders
+        where business_id=$1 and status <> 'CANCELLED'
+          and (status in ('APPROVED','CONFIRMED') or (advance_paid + remaining_paid) > 0)
+          and coalesce(approved_at, fully_paid_at, created_at) >= now() - interval '30 days'
         group by 1
       ) t group by day order by day`, [b])).rows;
+
+    byMethod = (await q(`
+      select method, count(*)::int as count, coalesce(sum(total),0)::float as total
+      from (
+        select payment_method as method, total
+        from orders
+        where business_id=$1 and status='PAID' and payment_method is not null and ${TODAY('paid_at')}
+        union all
+        select payment_method as method, (advance_paid + remaining_paid) as total
+        from bookings
+        where business_id=$1 and status <> 'CANCELLED' and status <> 'NO_SHOW'
+          and payment_method is not null and (advance_paid + remaining_paid) > 0
+          and ${TODAY('coalesce(checked_out_at, checked_in_at, created_at)')}
+        union all
+        select payment_method as method, (advance_paid + remaining_paid) as total
+        from reservation_orders
+        where business_id=$1 and status <> 'CANCELLED'
+          and payment_method is not null and (advance_paid + remaining_paid) > 0
+          and ${TODAY('coalesce(approved_at, fully_paid_at, created_at)')}
+      ) p group by method order by 3 desc`, [b])).rows;
 
     topItems = (await q(`
       select oi.name, sum(oi.qty)::int as qty, sum(oi.qty*oi.unit_price)::float as revenue
       from order_items oi
       join orders o on o.id = oi.order_id
-      join inventory inv on inv.business_id = o.business_id and lower(inv.name) = lower(oi.name)
       where o.business_id=$1 and o.status='PAID'
         and coalesce(oi.cancelled, false) = false
       group by oi.name order by sum(oi.qty) desc limit 8`, [b])).rows;
@@ -219,28 +252,53 @@ r.get('/', h(async (req, res) => {
         count(*) filter (where check_out=(now() ${TZ})::date and status='CHECKED_IN')::int as departures_today,
         count(*) filter (where status='BOOKED')::int as upcoming,
         count(*)::int as total_bookings,
-        coalesce(sum(amount) filter (where status='CHECKED_OUT'),0)::float as total_booking_revenue
+        coalesce(sum(amount) filter (where status in ('CHECKED_IN','CHECKED_OUT')),0)::float as total_booking_revenue,
+        coalesce(sum(advance_paid + remaining_paid) filter (where status not in ('CANCELLED','NO_SHOW')),0)::float as total_booking_collected,
+        coalesce(sum(greatest(0, amount - advance_paid - remaining_paid)) filter (where status not in ('CANCELLED','NO_SHOW')),0)::float as booking_outstanding
       from bookings where business_id=$1`, [b])).rows[0];
 
     const resStat = (await q(`
-      select count(*) filter (where status='PENDING')::int as pending_res,
-             count(*) filter (where status='APPROVED' and fully_paid_at is null)::int as unpaid_res,
-             count(*)::int as total_res,
-             coalesce(sum(total) filter (where status='APPROVED'),0)::float as total_res_revenue
+      select
+        count(*) filter (where order_type='RESERVATION' and status='PENDING')::int as pending_res,
+        count(*) filter (where order_type='RESERVATION' and status <> 'CANCELLED' and (advance_paid + remaining_paid) < total)::int as unpaid_res,
+        coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) filter (where order_type='RESERVATION' and status <> 'CANCELLED'),0)::float as res_revenue,
+        coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) filter (where order_type='CAPTAIN' and status <> 'CANCELLED'),0)::float as captain_revenue,
+        coalesce(sum(total) filter (where order_type='CAPTAIN' and status='PENDING'),0)::float as pending_captain_value
       from reservation_orders where business_id=$1`, [b])).rows[0];
 
-    const combinedRevenue = allTime.total + bookingStats.total_booking_revenue + resStat.total_res_revenue;
+    const combinedRevenue = allTime.total + bookingStats.total_booking_revenue + resStat.res_revenue + resStat.captain_revenue;
     const bookingToday = (await q(`
       select coalesce(sum(amount),0)::float as total
-      from bookings where business_id=$1 and status='CHECKED_OUT' and ${TODAY('checked_out_at')}`, [b])).rows[0].total;
-    const todayTotal = today.total + bookingToday;
+      from bookings where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
+        and ${TODAY('coalesce(checked_out_at, checked_in_at, created_at)')}`, [b])).rows[0].total;
+    const resToday = (await q(`
+      select coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end),0)::float as total
+      from reservation_orders where business_id=$1 and status <> 'CANCELLED'
+        and ${TODAY('coalesce(approved_at, fully_paid_at, created_at)')}`, [b])).rows[0].total;
+    const todayTotal = today.total + bookingToday + resToday;
 
-    recentBookings = (await q(`select id, guest_name, room, check_in, check_out, status, amount::float as amount
+    recentBookings = (await q(`select id, guest_name, room, check_in::text, check_out::text, status, amount::float as amount
       from bookings where business_id=$1 order by created_at desc limit 6`, [b])).rows;
     recentReservations = (await q(`
-      select ro.id, ro.number, ro.guest_name, ro.reservation_date, ro.activity, ro.status,
+      select ro.id, ro.number, ro.guest_name, ro.reservation_date::text, ro.activity, ro.status,
              ro.total::float as total, ro.advance_paid::float as advance_paid
-      from reservation_orders ro where ro.business_id=$1 order by ro.created_at desc limit 6`, [b])).rows;
+      from reservation_orders ro
+      where ro.business_id=$1 and ro.order_type='RESERVATION'
+      order by ro.created_at desc limit 6`, [b])).rows;
+
+    recentExpenses = (await q(`
+      select e.id, e.description, e.amount::float, e.department, e.expense_date::text,
+             u.name as created_by_name
+      from expenses e join users u on u.id = e.created_by
+      where e.business_id=$1 and e.status='APPROVED'
+      order by e.expense_date desc, e.created_at desc limit 6`, [b])).rows;
+
+    recentRequisitions = (await q(`
+      select e.id, e.description, e.amount::float, e.qty, e.unit_price::float, e.status, e.expense_date::text,
+             ${fmt('e.created_at')} as created_at
+      from expenses e
+      where e.business_id=$1 and e.status='PENDING'
+      order by e.created_at desc limit 6`, [b])).rows;
 
     stats[0] = { label: 'Revenue today', value: todayTotal, money: true };
     stats[1] = { label: 'All-time revenue', value: combinedRevenue, money: true };
@@ -256,11 +314,13 @@ r.get('/', h(async (req, res) => {
       { label: 'Pending reservations', value: resStat.pending_res },
       { label: 'Total bookings', value: bookingStats.total_bookings },
       { label: 'Booking revenue', value: bookingStats.total_booking_revenue, money: true },
-      { label: 'Captain orders revenue', value: resStat.total_res_revenue, money: true },
+      { label: 'Reservations revenue', value: resStat.res_revenue, money: true },
+      { label: 'Booking balance due', value: bookingStats.booking_outstanding, money: true },
+      { label: 'Captain orders value', value: resStat.captain_revenue + resStat.pending_captain_value, money: true },
     );
   }
 
-  res.json({ stats, byMethod, recent, recentCaptainOrders, lowStock, revenueChart, recentBookings, recentReservations, bookingStats, topItems });
+  res.json({ stats, byMethod, recent, recentCaptainOrders, lowStock, revenueChart, recentBookings, recentReservations, bookingStats, topItems, recentExpenses, recentRequisitions });
 }));
 
 export default r;

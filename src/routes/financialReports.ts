@@ -21,33 +21,42 @@ r.get('/summary', h(async (req, res) => {
   const { from, to } = req.query as Record<string, string>;
   if (!from || !to) throw err(400, 'from and to dates are required');
 
-  const [sales, bookingRev, expenseTotal] = await Promise.all([
-    q(`select coalesce(sum(total),0)::float as total, count(*)::int as count
+  const [sales, bookingRev, reservationRev, expenseTotal] = await Promise.all([
+    q(`select coalesce(sum(case when status='PAID' then total else amount_paid end) filter (where status <> 'CANCELLED'),0)::float as total,
+              count(*) filter (where status='PAID')::int as count
        from orders
-       where business_id=$1 and status='PAID'
-         and (paid_at ${TZ})::date between $2 and $3`,
+       where business_id=$1
+         and (coalesce(paid_at, created_at) ${TZ})::date between $2 and $3`,
       [u.businessId, from, to]),
     q(`select coalesce(sum(amount),0)::float as total
        from bookings
        where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
-         and check_in between $2 and $3`,
+         and (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date between $2 and $3`,
       [u.businessId, from, to]),
-    q(`select coalesce(sum(amount),0)::float as total
+    q(`select coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end),0)::float as total
+       from reservation_orders
+       where business_id=$1 and status <> 'CANCELLED'
+         and (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date between $2 and $3`,
+      [u.businessId, from, to]),
+    q(`select coalesce(sum(amount) filter (where status='APPROVED'),0)::float as total,
+              coalesce(sum(amount) filter (where status='PENDING'),0)::float as pending
        from expenses
        where business_id=$1 and expense_date between $2 and $3`,
       [u.businessId, from, to]),
   ]);
 
-  const revenue  = sales.rows[0].total + bookingRev.rows[0].total;
+  const revenue  = sales.rows[0].total + bookingRev.rows[0].total + reservationRev.rows[0].total;
   const expenses = expenseTotal.rows[0].total;
   res.json({
     from, to,
-    salesRevenue:   sales.rows[0].total,
-    salesCount:     sales.rows[0].count,
-    bookingRevenue: bookingRev.rows[0].total,
-    totalRevenue:   revenue,
-    totalExpenses:  expenses,
-    grossProfit:    revenue - expenses,
+    salesRevenue:       sales.rows[0].total,
+    salesCount:         sales.rows[0].count,
+    bookingRevenue:     bookingRev.rows[0].total,
+    reservationRevenue: reservationRev.rows[0].total,
+    totalRevenue:       revenue,
+    totalExpenses:      expenses,
+    pendingExpenses:    expenseTotal.rows[0].pending,
+    grossProfit:        revenue - expenses,
   });
 }));
 
@@ -58,17 +67,33 @@ r.get('/daily', h(async (req, res) => {
   if (!from || !to) throw err(400, 'from and to dates are required');
 
   const [orders, expenses] = await Promise.all([
-    q(`select (paid_at ${TZ})::date as day,
-              coalesce(sum(total),0)::float as revenue,
-              count(*)::int as orders
-       from orders
-       where business_id=$1 and status='PAID'
-         and (paid_at ${TZ})::date between $2 and $3
-       group by 1 order by 1`,
+    q(`select day::text as day, coalesce(sum(revenue),0)::float as revenue, coalesce(sum(orders),0)::int as orders
+       from (
+         select (paid_at ${TZ})::date as day, sum(total) as revenue, count(*) as orders
+         from orders
+         where business_id=$1 and status='PAID'
+           and (paid_at ${TZ})::date between $2 and $3
+         group by 1
+         union all
+         select (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date as day, sum(amount) as revenue, count(*) as orders
+         from bookings
+         where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
+           and (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date between $2 and $3
+         group by 1
+         union all
+         select (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date as day,
+                sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) as revenue,
+                count(*) as orders
+         from reservation_orders
+         where business_id=$1 and status <> 'CANCELLED'
+           and (status in ('APPROVED','CONFIRMED') or (advance_paid + remaining_paid) > 0)
+           and (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date between $2 and $3
+         group by 1
+       ) t group by day order by day`,
       [u.businessId, from, to]),
-    q(`select expense_date as day, coalesce(sum(amount),0)::float as expenses
+    q(`select expense_date::text as day, coalesce(sum(amount),0)::float as expenses
        from expenses
-       where business_id=$1 and expense_date between $2 and $3
+       where business_id=$1 and status='APPROVED' and expense_date between $2 and $3
        group by 1 order by 1`,
       [u.businessId, from, to]),
   ]);
@@ -81,22 +106,55 @@ r.get('/payments', h(async (req, res) => {
   const { from, to } = req.query as Record<string, string>;
   if (!from || !to) throw err(400, 'from and to dates are required');
 
-  const [byMethod, outstanding] = await Promise.all([
-    q(`select payment_method as method,
-              count(*)::int as count,
-              sum(total)::float as total
-       from orders
-       where business_id=$1 and status='PAID'
-         and (paid_at ${TZ})::date between $2 and $3
-       group by 1 order by 3 desc`,
+  const [byMethod, orderOutstanding, bookingOutstanding, resOutstanding] = await Promise.all([
+    q(`select method, count(*)::int as count, coalesce(sum(total),0)::float as total
+       from (
+         select payment_method as method, total
+         from orders
+         where business_id=$1 and status='PAID' and payment_method is not null
+           and (paid_at ${TZ})::date between $2 and $3
+         union all
+         select payment_method as method, (advance_paid + remaining_paid) as total
+         from bookings
+         where business_id=$1 and status not in ('CANCELLED','NO_SHOW')
+           and payment_method is not null and (advance_paid + remaining_paid) > 0
+           and (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date between $2 and $3
+         union all
+         select payment_method as method, (advance_paid + remaining_paid) as total
+         from reservation_orders
+         where business_id=$1 and status <> 'CANCELLED'
+           and payment_method is not null and (advance_paid + remaining_paid) > 0
+           and (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date between $2 and $3
+       ) p group by method order by 3 desc`,
       [u.businessId, from, to]),
     q(`select count(*)::int as count,
-              coalesce(sum(total - amount_paid),0)::float as outstanding
+              coalesce(sum(greatest(0, total - amount_paid)),0)::float as outstanding
        from orders
        where business_id=$1 and status='PENDING'`,
       [u.businessId]),
+    q(`select count(*)::int as count,
+              coalesce(sum(greatest(0, amount - advance_paid - remaining_paid)),0)::float as outstanding
+       from bookings
+       where business_id=$1 and status not in ('CANCELLED','NO_SHOW')
+         and (advance_paid + remaining_paid) < amount`,
+      [u.businessId]),
+    q(`select count(*)::int as count,
+              coalesce(sum(greatest(0, total - advance_paid - remaining_paid)),0)::float as outstanding
+       from reservation_orders
+       where business_id=$1 and status <> 'CANCELLED'
+         and (advance_paid + remaining_paid) < total`,
+      [u.businessId]),
   ]);
-  res.json({ byMethod: byMethod.rows, outstanding: outstanding.rows[0] });
+  res.json({
+    byMethod: byMethod.rows,
+    outstanding: {
+      count: orderOutstanding.rows[0].count + bookingOutstanding.rows[0].count + resOutstanding.rows[0].count,
+      outstanding: orderOutstanding.rows[0].outstanding + bookingOutstanding.rows[0].outstanding + resOutstanding.rows[0].outstanding,
+      orders: orderOutstanding.rows[0],
+      bookings: bookingOutstanding.rows[0],
+      reservations: resOutstanding.rows[0],
+    },
+  });
 }));
 
 /** Stock movement report */
@@ -180,7 +238,7 @@ r.get('/occupancy', h(async (req, res) => {
     q(`select count(*)::int as total,
               count(*) filter (where status='OCCUPIED')::int as occupied,
               count(*) filter (where status='AVAILABLE')::int as available
-       from rooms where business_id=$1`,
+       from premises where business_id=$1 and kind='ROOM'`,
       [u.businessId]),
   ]);
   res.json({ bookings: bookings.rows, rooms: rooms.rows[0] });

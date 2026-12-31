@@ -508,11 +508,62 @@ export async function init() {
   await q(`create table if not exists shifts(
     id uuid primary key default gen_random_uuid(),
     business_id uuid not null,
-    user_id uuid not null references users(id),
-    started_at timestamptz not null default now(),
-    ended_at timestamptz,
+    user_id uuid references users(id),
+    staff_name text,
+    staff_role text,
+    shift_date date not null default current_date,
+    start_time time not null default '08:00',
+    end_time time not null default '16:00',
     notes text
   )`);
+  // Migrate existing shifts table to new schema
+  await q(`alter table shifts alter column user_id drop not null`);
+  await q(`alter table shifts add column if not exists staff_name text`);
+  await q(`alter table shifts add column if not exists staff_role text`);
+  await q(`alter table shifts add column if not exists shift_date date not null default current_date`);
+  await q(`alter table shifts add column if not exists start_time time not null default '08:00'`);
+  await q(`alter table shifts add column if not exists end_time time not null default '16:00'`);
+
+  // ── Shift schedules (recurring weekly templates) ──────────────────────────
+  await q(`create table if not exists shift_schedules(
+    id uuid primary key default gen_random_uuid(),
+    business_id uuid not null,
+    user_id uuid references users(id),
+    staff_name text,
+    staff_role text not null,
+    days_of_week int[] not null,
+    start_time time not null,
+    end_time time not null,
+    active boolean not null default true,
+    notes text,
+    created_at timestamptz not null default now()
+  )`);
+
+  // ── Day-off schedule (weekly recurring days off per employee) ──────────────
+  await q(`create table if not exists day_off_schedules(
+    id uuid primary key default gen_random_uuid(),
+    business_id uuid not null,
+    user_id uuid references users(id) on delete cascade,
+    staff_name text,
+    staff_role text,
+    days_off int[] not null default '{}',
+    notes text,
+    updated_at timestamptz not null default now()
+  )`);
+  await q(`
+    do $$ begin
+      create unique index day_off_schedules_user_uniq
+        on day_off_schedules(business_id, user_id) where user_id is not null;
+    exception when others then null;
+    end $$
+  `);
+  await q(`
+    do $$ begin
+      create unique index day_off_schedules_ext_uniq
+        on day_off_schedules(business_id, staff_name) where user_id is null;
+    exception when others then null;
+    end $$
+  `);
 
   // ── Notifications ─────────────────────────────────────────────────────────
   await q(`create table if not exists notifications(

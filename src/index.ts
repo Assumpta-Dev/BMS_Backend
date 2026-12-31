@@ -21,6 +21,7 @@ import kitchen from './routes/kitchen';
 import expenses from './routes/expenses';
 import financialReports from './routes/financialReports';
 import notifications from './routes/notifications';
+import shifts from './routes/shifts';
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'dev-secret-change-me') {
   throw new Error('JWT_SECRET must be configured with a private value before starting the API');
@@ -60,6 +61,7 @@ app.use('/api/kitchen', auth, kitchen);
 app.use('/api/expenses', auth, expenses);
 app.use('/api/financial-reports', auth, financialReports);
 app.use('/api/notifications', auth, notifications);
+app.use('/api/shifts', auth, shifts);
 
 app.use((e: any, _req: Request, res: Response, _next: NextFunction) => {
   if (!e.status) console.error(e);
