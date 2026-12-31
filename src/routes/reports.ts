@@ -4,6 +4,9 @@ import { allow, err, h } from '../auth';
 
 const r = Router();
 
+const REPORT_KINDS = ['SALES', 'HANDOVER', 'BAR', 'GENERAL'] as const;
+const REPORT_STATUSES = ['DRAFT', 'SUBMITTED'] as const;
+
 r.get('/summary', allow('RECEPTION', 'SALES'), h(async (req, res) => {
   const p = [req.user!.businessId, req.user!.id];
   const byMethod = (await q(
@@ -38,7 +41,17 @@ r.post('/', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
   const u = req.user!;
   const { kind, title, body, status } = req.body || {};
   if (!title?.trim()) throw err(400, 'Title is required');
-  const k = ['SALES', 'HANDOVER', 'BAR', 'GENERAL'].includes(kind) ? kind : 'HANDOVER';
+  if (kind !== undefined && kind !== null && kind !== '' &&
+      (typeof kind !== 'string' || !REPORT_KINDS.includes(kind as typeof REPORT_KINDS[number]))) {
+    throw err(400, 'Invalid report kind');
+  }
+  if (status !== undefined && status !== null && status !== '' &&
+      (typeof status !== 'string' || !REPORT_STATUSES.includes(status as typeof REPORT_STATUSES[number]))) {
+    throw err(400, 'Invalid report status');
+  }
+  const k = typeof kind === 'string' && REPORT_KINDS.includes(kind as typeof REPORT_KINDS[number])
+    ? kind as typeof REPORT_KINDS[number]
+    : 'HANDOVER';
   const s = status === 'SUBMITTED' ? 'SUBMITTED' : 'DRAFT';
   // body required only when submitting
   if (s === 'SUBMITTED' && !body?.trim()) throw err(400, 'Report details are required before submitting');
@@ -52,6 +65,14 @@ r.post('/', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
 r.patch('/:id', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
   const u = req.user!;
   const { kind, title, body, status } = req.body || {};
+  if (kind !== undefined && kind !== null && kind !== '' &&
+      (typeof kind !== 'string' || !REPORT_KINDS.includes(kind as typeof REPORT_KINDS[number]))) {
+    throw err(400, 'Invalid report kind');
+  }
+  if (status !== undefined && status !== null && status !== '' &&
+      (typeof status !== 'string' || !REPORT_STATUSES.includes(status as typeof REPORT_STATUSES[number]))) {
+    throw err(400, 'Invalid report status');
+  }
   // status can only move DRAFT->SUBMITTED
   const newStatus = status === 'SUBMITTED' ? 'SUBMITTED' : null;
   if (!title && !body && !kind && !newStatus) throw err(400, 'Nothing to update');
@@ -63,10 +84,12 @@ r.patch('/:id', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
   }
   const { rowCount } = await q(
     `update reports set
-       kind=coalesce($1,kind), title=coalesce($2,title), body=coalesce($3,body),
+      kind=coalesce($1,kind), title=coalesce($2,title), body=coalesce($3,body),
        status=coalesce($4,status)
      where id=$5 and author_id=$6 and business_id=$7 and status in ('DRAFT','SUBMITTED')`,
-    [kind || null, title?.trim() || null, body?.trim() || null, newStatus,
+    [typeof kind === 'string' && REPORT_KINDS.includes(kind as typeof REPORT_KINDS[number])
+       ? kind as typeof REPORT_KINDS[number] : null,
+      title?.trim() || null, body?.trim() || null, newStatus,
      req.params.id, u.id, u.businessId]);
   if (!rowCount) throw err(404, 'Report not found or already reviewed');
   res.json({ ok: true });

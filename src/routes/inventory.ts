@@ -30,11 +30,15 @@ r.post('/', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (req,
   const { name, category, subCategory, department, unitPrice, quantity, minStockLevel } = req.body || {};
   if (!name || !(Number(unitPrice) >= 0) || !(Number(quantity) >= 0))
     throw err(400, 'Name, unit price and quantity are required');
-  if (department && !DEPARTMENTS.includes(department))
+  if (department !== undefined && department !== null && department !== '' &&
+      (typeof department !== 'string' || !DEPARTMENTS.includes(department as typeof DEPARTMENTS[number])))
     throw err(400, 'Invalid department');
-  if (u.role === 'KITCHEN' && department !== 'KITCHEN')
+  const selectedDepartment = typeof department === 'string' && DEPARTMENTS.includes(department as typeof DEPARTMENTS[number])
+    ? department as typeof DEPARTMENTS[number]
+    : null;
+  if (u.role === 'KITCHEN' && selectedDepartment !== 'KITCHEN')
     throw err(403, 'Kitchen staff can only add items to the Kitchen department');
-  if (u.role === 'STORE_MANAGER' && department !== 'HOUSEKEEPING')
+  if (u.role === 'STORE_MANAGER' && selectedDepartment !== 'HOUSEKEEPING')
     throw err(403, 'Store manager can only add items to the Housekeeping department');
 
   await tx(async (c) => {
@@ -42,17 +46,17 @@ r.post('/', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (req,
       `insert into inventory(business_id,name,category,sub_category,department,unit_price,stocked,min_stock_level)
        values($1,$2,$3,$4,$5,$6,$7,$8) returning id,name`,
       [u.businessId, name, category || 'General', subCategory || null,
-       department || 'BAR', Number(unitPrice),
+       selectedDepartment || 'BAR', Number(unitPrice),
        Math.floor(Number(quantity)), Math.floor(Number(minStockLevel) || 5)]);
     if (Number(quantity) > 0) {
       await c.query(
         `insert into stock_movements(business_id,inventory_item_id,item_name,movement_type,qty,unit_cost,notes,created_by)
          values($1,$2,$3,'RECEIVED',$4,$5,$6,$7)`,
         [u.businessId, rows[0].id, rows[0].name, Math.floor(Number(quantity)),
-         Number(unitPrice), `Initial stock — ${department || 'BAR'}`, u.id]);
+         Number(unitPrice), `Initial stock — ${selectedDepartment || 'BAR'}`, u.id]);
     }
     await audit(c, { businessId: u.businessId, userId: u.id, userName: u.name,
-      action: 'CREATE', entity: 'inventory', entityId: rows[0].id, detail: { name, quantity, department } });
+      action: 'CREATE', entity: 'inventory', entityId: rows[0].id, detail: { name, quantity, department: selectedDepartment } });
   });
   res.status(201).json({ ok: true });
 }));
@@ -125,7 +129,12 @@ r.post('/:id/consume', allow('MANAGER', 'KITCHEN', 'STORE_MANAGER'), h(async (re
   const { quantity, movementType, notes } = req.body || {};
   const n = Math.floor(Number(quantity));
   if (!(n > 0)) throw err(400, 'Quantity must be above 0');
-  const type = movementType === 'WASTED' ? 'WASTED' : 'CONSUMED';
+  if (movementType !== undefined && movementType !== null &&
+      (typeof movementType !== 'string' || (movementType !== 'CONSUMED' && movementType !== 'WASTED'))) {
+    throw err(400, 'Invalid movement type');
+  }
+  const selectedMovementType = movementType === 'WASTED' ? 'WASTED' : 'CONSUMED';
+  const type = selectedMovementType;
 
   await tx(async (c) => {
     const { rows, rowCount } = await c.query(

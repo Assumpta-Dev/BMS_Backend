@@ -6,7 +6,7 @@ import { allow, err, h } from '../auth';
 const r = Router();
 r.use(allow('MANAGER', 'RECEPTION', 'SALES', 'KITCHEN'));
 
-const METHODS = ['CASH', 'MOMO', 'PHONE', 'BANK'];
+const METHODS = ['CASH', 'MOMO', 'PHONE', 'BANK'] as const;
 
 const LIST_COLS = `
   ro.id, ro.number, ro.nbr, ro.reservation_date, ro.guest_name, ro.guest_surname, ro.guest_phone,
@@ -59,6 +59,9 @@ r.post('/', h(async (req, res) => {
   const u = req.user!;
   const { reservationDate, guestName, guestSurname, guestPhone, activity, nbr, items, advancePaid, paymentMethod, paymentRef, notes, orderType } = req.body || {};
   if (!guestName || !reservationDate) throw err(400, 'Guest name and reservation date are required');
+  if (orderType !== undefined && orderType !== 'CAPTAIN' && orderType !== 'RESERVATION') {
+    throw err(400, 'Invalid order type');
+  }
   const type = orderType === 'CAPTAIN' ? 'CAPTAIN' : 'RESERVATION';
   if (type === 'CAPTAIN' && (!Array.isArray(items) || !items.length)) throw err(400, 'Add at least one item');
 
@@ -262,7 +265,10 @@ r.post('/:id/cancel', h(async (req, res) => {
 r.post('/:id/pay', h(async (req, res) => {
   const { amount, method, ref } = req.body || {};
   if (!(Number(amount) > 0)) throw err(400, 'Enter a payment amount');
-  if (!METHODS.includes(method)) throw err(400, 'Choose a payment method');
+  if (typeof method !== 'string' || !METHODS.includes(method as typeof METHODS[number])) {
+    throw err(400, 'Choose a payment method');
+  }
+  const paymentMethod = method as typeof METHODS[number];
 
   await tx(async (c) => {
     const ro = (await c.query(
@@ -285,7 +291,7 @@ r.post('/:id/pay', h(async (req, res) => {
          remaining_paid=$1, payment_method=$2, payment_ref=$3,
          fully_paid_at=case when $4 then now() else fully_paid_at end
        where id=$5`,
-      [newRemaining, method, ref || null, fullyPaid, ro.id]);
+      [newRemaining, paymentMethod, ref || null, fullyPaid, ro.id]);
   });
   res.json({ ok: true });
 }));

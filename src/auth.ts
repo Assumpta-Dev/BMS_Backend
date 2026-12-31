@@ -8,8 +8,17 @@ declare global {
   namespace Express { interface Request { user?: AuthUser } }
 }
 
-const secret = () => process.env.JWT_SECRET || 'dev-secret-change-me';
-export const sign = (u: AuthUser) => jwt.sign(u, secret(), { expiresIn: '12h' });
+const ROLES: readonly Role[] = ['SYSTEM_ADMIN', 'MANAGER', 'RECEPTION', 'SALES', 'KITCHEN', 'STORE_MANAGER'];
+
+const secret = () => {
+  const value = process.env.JWT_SECRET;
+  if (!value || value === 'dev-secret-change-me') {
+    throw new Error('JWT_SECRET must be configured with a private value');
+  }
+  return value;
+};
+
+export const sign = (u: AuthUser) => jwt.sign(u, secret(), { expiresIn: '12h', algorithm: 'HS256' });
 
 export const err = (status: number, message: string) => Object.assign(new Error(message), { status });
 
@@ -58,13 +67,20 @@ export const csrfOrigin = (req: Request, _res: Response, next: NextFunction) => 
 };
 
 export const auth = (req: Request, _res: Response, next: NextFunction) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  const authorization = req.get('authorization') || '';
+  const bearer = /^Bearer\s+([^\s]+)$/i.exec(authorization);
+  if (!bearer) return next(err(401, 'Please log in again'));
   try {
-    const p = jwt.verify(token, secret()) as AuthUser;
+    const p = jwt.verify(bearer[1], secret(), { algorithms: ['HS256'] });
+    if (typeof p === 'string' || typeof p.id !== 'string' || typeof p.name !== 'string' ||
+        !ROLES.includes(p.role as Role) ||
+        (p.businessId !== null && typeof p.businessId !== 'string')) {
+      return next(err(401, 'Please log in again'));
+    }
     req.user = { id: p.id, role: p.role, businessId: p.businessId, name: p.name };
-    next();
+    return next();
   } catch {
-    next(err(401, 'Please log in again'));
+    return next(err(401, 'Please log in again'));
   }
 };
 

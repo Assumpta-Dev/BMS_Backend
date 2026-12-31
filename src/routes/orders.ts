@@ -6,7 +6,7 @@ import { allow, err, h } from '../auth';
 const r = Router();
 r.use(allow('MANAGER', 'RECEPTION', 'SALES', 'KITCHEN'));
 
-const METHODS = ['CASH', 'MOMO', 'PHONE', 'BANK'];
+const METHODS = ['CASH', 'MOMO', 'PHONE', 'BANK'] as const;
 
 // Determine department from item name/category heuristic or explicit field
 function dept(item: { department?: string; name: string }): 'KITCHEN' | 'BAR' {
@@ -201,7 +201,10 @@ r.post('/:id/items/:itemId/cancel', allow('MANAGER', 'RECEPTION', 'SALES'), h(as
 r.post('/:id/pay', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
   const u = req.user!;
   const { method, ref, amount } = req.body || {};
-  if (!METHODS.includes(method)) throw err(400, 'Choose a valid payment method');
+  if (typeof method !== 'string' || !METHODS.includes(method as typeof METHODS[number])) {
+    throw err(400, 'Choose a valid payment method');
+  }
+  const paymentMethod = method as typeof METHODS[number];
   const paying = Number(amount);
   if (!(paying > 0)) throw err(400, 'Enter a payment amount greater than 0');
 
@@ -224,11 +227,11 @@ r.post('/:id/pay', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) =>
          paid_by=case when $4 then $5 else paid_by end,
          paid_at=case when $4 then now() else paid_at end
        where id=$6`,
-      [newPaid, method, ref || null, fullyPaid, u.id, o.id]);
+      [newPaid, paymentMethod, ref || null, fullyPaid, u.id, o.id]);
 
     await audit(c, { businessId: u.businessId, userId: u.id, userName: u.name,
       action: fullyPaid ? 'PAID' : 'PARTIAL_PAYMENT', entity: 'order', entityId: o.id,
-      detail: { amount: applying, method } });
+      detail: { amount: applying, method: paymentMethod } });
   });
   res.json({ ok: true });
 }));

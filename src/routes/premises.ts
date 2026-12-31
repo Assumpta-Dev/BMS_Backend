@@ -49,18 +49,21 @@ r.post('/', allow('MANAGER'), h(async (req, res) => {
   const u = req.user!;
   const { name, kind, capacity, pricePerNight, description, facilities } = req.body || {};
   if (!name) throw err(400, 'Name is required');
-  if (!KINDS.includes(kind)) throw err(400, `kind must be ROOM or MEETING_ROOM`);
+  if (typeof kind !== 'string' || !KINDS.includes(kind as typeof KINDS[number])) {
+    throw err(400, 'kind must be ROOM or MEETING_ROOM');
+  }
+  const premiseKind = kind as typeof KINDS[number];
   try {
     const { rows } = await q(
       `insert into premises(business_id, name, kind, capacity, price_per_night, description, facilities)
        values($1,$2,$3,$4,$5,$6,$7) returning id`,
-      [u.businessId, name, kind, Number(capacity) || 1,
+      [u.businessId, name, premiseKind, Number(capacity) || 1,
        Number(pricePerNight) || 0, description || null, facilities || null]);
     await audit({ query: q }, { businessId: u.businessId, userId: u.id, userName: u.name,
-      action: 'CREATE', entity: 'premise', entityId: rows[0].id, detail: { name, kind } });
+      action: 'CREATE', entity: 'premise', entityId: rows[0].id, detail: { name, kind: premiseKind } });
     res.status(201).json({ id: rows[0].id });
   } catch (e: any) {
-    if (e.code === '23505') throw err(409, `${kind === 'MEETING_ROOM' ? 'Meeting room' : 'Room'} "${name}" already exists`);
+    if (e.code === '23505') throw err(409, `${premiseKind === 'MEETING_ROOM' ? 'Meeting room' : 'Room'} "${name}" already exists`);
     throw e;
   }
 }));

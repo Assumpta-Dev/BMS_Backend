@@ -22,12 +22,23 @@ import expenses from './routes/expenses';
 import financialReports from './routes/financialReports';
 import notifications from './routes/notifications';
 
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'dev-secret-change-me') {
+  throw new Error('JWT_SECRET must be configured with a private value before starting the API');
+}
+
 const app = express();
 const allowedClientOrigins = (process.env.CLIENT_URL || '')
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
-app.use(cors({ origin: allowedClientOrigins.length ? allowedClientOrigins : false }));
+const corsOptions: cors.CorsOptions = {
+  origin: allowedClientOrigins.length ? allowedClientOrigins : false,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true,
+};
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use(express.json());
 app.use('/api', csrfOrigin);
 
