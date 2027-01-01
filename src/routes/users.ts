@@ -115,6 +115,17 @@ r.patch('/:id', h(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// Manager deletes their own staff member
+r.delete('/:id', allow('MANAGER'), h(async (req, res) => {
+  const u = req.user!;
+  const { rowCount } = await q(
+    `delete from users where id=$1 and business_id=$2 and role<>'MANAGER'`,
+    [req.params.id, u.businessId]
+  );
+  if (!rowCount) throw err(404, 'Staff member not found');
+  res.json({ ok: true });
+}));
+
 async function seedInventory(businessId: string) {
   const items: { name: string; category: string }[] = [
     // SOFT DRINKS
