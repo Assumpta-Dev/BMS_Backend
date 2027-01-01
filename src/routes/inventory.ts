@@ -6,11 +6,33 @@ const r = Router();
 
 const DEPARTMENTS = ['BAR', 'KITCHEN', 'HOUSEKEEPING'] as const;
 
-const SELECT = `id, name, category, sub_category, department, unit_price::float,
-  stocked, sold, min_stock_level,
-  (stocked-sold) as remaining,
-  ((stocked-sold)*unit_price)::float as stock_value,
-  (sold*unit_price)::float as sold_value`;
+const SELECT = `i.id, i.name, i.category, i.sub_category, i.department, i.unit_price::float,
+  i.stocked, i.sold, i.min_stock_level,
+  (i.stocked - i.sold) as remaining,
+  ((i.stocked - i.sold) * i.unit_price)::float as stock_value,
+  (i.sold * i.unit_price)::float as sold_value,
+  coalesce(prev.closing_stock, i.stocked)::int as open_stock,
+  coalesce((
+    select sum(sm.qty)::int
+    from stock_movements sm
+    where sm.business_id = i.business_id
+      and sm.inventory_item_id = i.id
+      and sm.movement_type = 'RECEIVED'
+      and prev.created_at is not null
+      and sm.created_at > prev.created_at
+  ), 0)::int as add_stock,
+  greatest(0,
+    coalesce(prev.closing_stock, i.stocked) +
+    coalesce((
+      select sum(sm.qty)::int
+      from stock_movements sm
+      where sm.business_id = i.business_id
+        and sm.inventory_item_id = i.id
+        and sm.movement_type = 'RECEIVED'
+        and prev.created_at is not null
+        and sm.created_at > prev.created_at
+    ), 0) - (i.stocked - i.sold)
+  )::int as out_stock`;
 
 const ROLE_DEPT: Record<string, typeof DEPARTMENTS[number]> = {
   SALES: 'BAR',
@@ -24,9 +46,20 @@ r.get('/', allow('MANAGER', 'RECEPTION', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h
   const { department } = req.query as Record<string, string>;
   const dept = ROLE_DEPT[u.role] ?? department;
   const { rows } = await q(
-    `select ${SELECT} from inventory where business_id=$1
-     ${dept ? 'and department=$2' : ''}
-     order by department, category, name`,
+    `select ${SELECT}
+     from inventory i
+     left join lateral (
+       select brl.closing_stock, br.created_at
+       from bar_report_lines brl
+       join bar_reports br on br.id = brl.report_id
+       where br.business_id = i.business_id
+         and brl.item_id = i.id
+       order by br.report_date desc, br.created_at desc
+       limit 1
+     ) prev on i.department = 'BAR'
+     where i.business_id=$1
+     ${dept ? 'and i.department=$2' : ''}
+     order by i.department, i.category, i.name`,
     dept ? [u.businessId, dept] : [u.businessId]);
   res.json(rows);
 }));
@@ -133,7 +166,7 @@ r.post('/:id/transfer', allow('MANAGER'), h(async (req, res) => {
 }));
 
 /** Consumption / waste write-off (CONSUMED or WASTED) */
-r.post('/:id/consume', allow('MANAGER', 'KITCHEN', 'STORE_MANAGER'), h(async (req, res) => {
+r.post('/:id/consume', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (req, res) => {
   const u = req.user!;
   const { quantity, movementType, notes } = req.body || {};
   const n = Math.floor(Number(quantity));
@@ -148,10 +181,12 @@ r.post('/:id/consume', allow('MANAGER', 'KITCHEN', 'STORE_MANAGER'), h(async (re
   await tx(async (c) => {
     const { rows, rowCount } = await c.query(
       `update inventory set sold=sold+$1 where id=$2 and business_id=$3
+       ${u.role === 'SALES' ? "and department='BAR'" : ''}
        ${u.role === 'KITCHEN' ? "and department='KITCHEN'" : ''}
-       ${u.role === 'STORE_MANAGER' ? "and department='HOUSEKEEPING'" : ''} returning name`,
+       ${u.role === 'STORE_MANAGER' ? "and department='HOUSEKEEPING'" : ''} returning name, (stocked - sold) as remaining`,
       [n, req.params.id, u.businessId]);
     if (!rowCount) throw err(404, 'Item not found');
+    if (rows[0].remaining < 0) throw err(409, `Not enough stock (${rows[0].remaining + n} available)`);
     await c.query(
       `insert into stock_movements(business_id,inventory_item_id,item_name,movement_type,qty,notes,created_by)
        values($1,$2,$3,$4,$5,$6,$7)`,
@@ -200,6 +235,7 @@ r.put('/:id', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (re
        sub_category=coalesce($3,sub_category),
        unit_price=coalesce($4,unit_price), min_stock_level=coalesce($5,min_stock_level)
      where id=$6 and business_id=$7
+     ${u.role === 'SALES' ? "and department='BAR'" : ''}
      ${u.role === 'KITCHEN' ? "and department='KITCHEN'" : ''}
      ${u.role === 'STORE_MANAGER' ? "and department='HOUSEKEEPING'" : ''}`,
     [name || null, category || null, subCategory ?? null,

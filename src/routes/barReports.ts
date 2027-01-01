@@ -4,31 +4,14 @@ import { allow, err, h } from '../auth';
 
 const r = Router();
 
-// Bar inventory — only BAR department items, grouped by category, with auto opening/added from previous report + stock movements
+// Bar inventory — only BAR department items, grouped by category; opening_stock is current available quantity, added_stock starts at 0
 r.get('/inventory', allow('SALES', 'MANAGER'), h(async (req, res) => {
   const { rows } = await q(
     `select i.id, i.name, i.category, i.unit_price::float as unit_price, i.stocked, i.sold,
             (i.stocked - i.sold) as remaining,
-            coalesce(prev.closing_stock, (i.stocked - i.sold))::int as opening_stock,
-            coalesce((
-              select sum(sm.qty)::int
-              from stock_movements sm
-              where sm.business_id = i.business_id
-                and sm.inventory_item_id = i.id
-                and sm.movement_type = 'RECEIVED'
-                and prev.created_at is not null
-                and sm.created_at > prev.created_at
-            ), 0)::int as added_stock
+            (i.stocked - i.sold)::int as opening_stock,
+            0::int as added_stock
      from inventory i
-     left join lateral (
-       select brl.closing_stock, br.created_at
-       from bar_report_lines brl
-       join bar_reports br on br.id = brl.report_id
-       where br.business_id = i.business_id
-         and brl.item_id = i.id
-       order by br.report_date desc, br.created_at desc
-       limit 1
-     ) prev on true
      where i.business_id=$1 and i.department='BAR'
      order by i.category, i.name`,
     [req.user!.businessId]);
@@ -143,11 +126,12 @@ r.post('/', allow('SALES'), h(async (req, res) => {
         [reportId, l.itemId || null, l.itemName, l.category,
          Number(l.unitPrice), openingStock, addedStock, closingStock]);
 
-      // Sync inventory so (stocked - sold) equals closingStock, and log SOLD movement
+      // Sync inventory so (stocked - sold) always equals closingStock (even if addedStock was typed on the report)
       if (l.itemId) {
         await c.query(
           `update inventory set
-             sold = greatest(0, stocked - $1)
+             stocked = greatest(stocked, $1),
+             sold    = greatest(0, greatest(stocked, $1) - $1)
            where id=$2 and business_id=$3`,
           [closingStock, l.itemId, u.businessId]);
         if (stockOut > 0) {
@@ -201,16 +185,46 @@ r.patch('/:id', allow('SALES'), h(async (req, res) => {
        req.params.id, u.businessId]);
 
     await c.query(`delete from bar_report_lines where report_id=$1`, [req.params.id]);
+    await c.query(
+      `delete from stock_movements where business_id=$1 and reference_type='bar_report' and reference_id=$2`,
+      [u.businessId, req.params.id]
+    );
+
+    const latestId = (await c.query(
+      `select id from bar_reports where business_id=$1 order by report_date desc, created_at desc limit 1`,
+      [u.businessId]
+    )).rows[0]?.id;
+    const isLatest = latestId === req.params.id;
 
     for (const l of lines) {
       const openingStock = Math.max(0, Math.floor(Number(l.openingStock)));
       const addedStock   = Math.max(0, Math.floor(Number(l.addedStock)));
       const closingStock = Math.max(0, Math.floor(Number(l.closingStock)));
+      const stockOut     = Math.max(0, (openingStock + addedStock) - closingStock);
       await c.query(
         `insert into bar_report_lines(report_id,item_id,item_name,category,unit_price,opening_stock,added_stock,closing_stock)
          values($1,$2,$3,$4,$5,$6,$7,$8)`,
         [req.params.id, l.itemId||null, l.itemName, l.category,
          Number(l.unitPrice), openingStock, addedStock, closingStock]);
+
+      if (l.itemId) {
+        if (isLatest) {
+          await c.query(
+            `update inventory set
+               stocked = greatest(stocked, $1),
+               sold    = greatest(0, greatest(stocked, $1) - $1)
+             where id=$2 and business_id=$3`,
+            [closingStock, l.itemId, u.businessId]
+          );
+        }
+        if (stockOut > 0) {
+          await c.query(
+            `insert into stock_movements(business_id,inventory_item_id,item_name,movement_type,qty,unit_cost,reference_id,reference_type,notes,created_by)
+             values($1,$2,$3,'SOLD',$4,$5,$6,'bar_report',$7,$8)`,
+            [u.businessId, l.itemId, l.itemName, stockOut, Number(l.unitPrice), req.params.id, `Bar report ${reportDate || ''}`, u.id]
+          );
+        }
+      }
     }
   });
   res.json({ ok: true });
