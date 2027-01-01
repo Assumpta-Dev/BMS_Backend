@@ -12,11 +12,17 @@ const SELECT = `id, name, category, sub_category, department, unit_price::float,
   ((stocked-sold)*unit_price)::float as stock_value,
   (sold*unit_price)::float as sold_value`;
 
-/** List all inventory — optionally filter by department */
+const ROLE_DEPT: Record<string, typeof DEPARTMENTS[number]> = {
+  SALES: 'BAR',
+  KITCHEN: 'KITCHEN',
+  STORE_MANAGER: 'HOUSEKEEPING',
+};
+
+/** List all inventory — Manager sees all (or filtered); department roles see only their own */
 r.get('/', allow('MANAGER', 'RECEPTION', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (req, res) => {
   const u = req.user!;
   const { department } = req.query as Record<string, string>;
-  const dept = u.role === 'STORE_MANAGER' ? 'HOUSEKEEPING' : department;
+  const dept = ROLE_DEPT[u.role] ?? department;
   const { rows } = await q(
     `select ${SELECT} from inventory where business_id=$1
      ${dept ? 'and department=$2' : ''}
@@ -36,6 +42,8 @@ r.post('/', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(async (req,
   const selectedDepartment = typeof department === 'string' && DEPARTMENTS.includes(department as typeof DEPARTMENTS[number])
     ? department as typeof DEPARTMENTS[number]
     : null;
+  if (u.role === 'SALES' && selectedDepartment !== 'BAR')
+    throw err(403, 'Services staff can only add items to the Bar & Beverage department');
   if (u.role === 'KITCHEN' && selectedDepartment !== 'KITCHEN')
     throw err(403, 'Kitchen staff can only add items to the Kitchen department');
   if (u.role === 'STORE_MANAGER' && selectedDepartment !== 'HOUSEKEEPING')
@@ -70,6 +78,7 @@ r.post('/:id/stock', allow('MANAGER', 'SALES', 'KITCHEN', 'STORE_MANAGER'), h(as
   await tx(async (c) => {
     const { rows, rowCount } = await c.query(
       `update inventory set stocked=stocked+$1 where id=$2 and business_id=$3
+       ${u.role === 'SALES' ? "and department='BAR'" : ''}
        ${u.role === 'KITCHEN' ? "and department='KITCHEN'" : ''}
        ${u.role === 'STORE_MANAGER' ? "and department='HOUSEKEEPING'" : ''} returning name,unit_price`,
       [n, req.params.id, u.businessId]);

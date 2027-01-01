@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { randomUUID } from 'crypto';
-import { q, tx, audit, fmt } from '../db';
+import { q, tx, audit, fmt, notify } from '../db';
 import { allow, err, h } from '../auth';
 
 const r = Router();
@@ -257,6 +257,30 @@ r.post('/:id/cancel', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res)
       [req.params.id]);
     await audit(c, { businessId: u.businessId, userId: u.id, userName: u.name,
       action: 'CANCEL', entity: 'order', entityId: req.params.id, detail: { reason } });
+    if (u.role !== 'MANAGER') {
+      await notify(c, {
+        businessId: u.businessId, type: 'ORDER_CANCELLED',
+        title: 'Bar order cancelled',
+        body: `${u.name} cancelled an order. Reason: ${reason.trim()}`,
+        referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'MANAGER',
+      });
+    }
+  });
+  res.json({ ok: true });
+}));
+
+r.delete('/:id', allow('MANAGER', 'RECEPTION', 'SALES'), h(async (req, res) => {
+  const u = req.user!;
+  const statusClause = u.role === 'MANAGER' ? '' : `and status in ('PENDING','CANCELLED')`;
+  await tx(async (c) => {
+    const { rows, rowCount } = await c.query(
+      `delete from orders where id=$1 and business_id=$2 ${statusClause} returning number`,
+      [req.params.id, u.businessId]);
+    if (!rowCount) throw err(400, 'Order not found or cannot be deleted');
+    await audit(c, {
+      businessId: u.businessId, userId: u.id, userName: u.name,
+      action: 'DELETE', entity: 'order', entityId: req.params.id, detail: { number: rows[0].number },
+    });
   });
   res.json({ ok: true });
 }));

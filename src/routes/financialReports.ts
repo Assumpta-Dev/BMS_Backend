@@ -1,103 +1,62 @@
 import { Router } from 'express';
 import { q, fmt } from '../db';
 import { allow, err, h } from '../auth';
+import { TZ, queryDailyExpenses, queryDailyRevenue, validateDateRange } from '../finance';
 
 const r = Router();
 r.use(allow('MANAGER'));
 
-const TZ = `at time zone 'Africa/Kigali'`;
-
-function dateRange(from?: string, to?: string): { sql: string; params: any[]; offset: number } {
-  const params: any[] = [];
-  const parts: string[] = [];
-  if (from) { params.push(from); parts.push(`>= $${params.length}::date`); }
-  if (to)   { params.push(to);   parts.push(`<= $${params.length}::date`); }
-  return { sql: parts.length ? parts.join(' and date_col ') : '', params, offset: params.length };
-}
-
-/** Daily revenue + expense + profit summary */
+/** Daily revenue + expense + profit summary (reuses shared finance queries) */
 r.get('/summary', h(async (req, res) => {
   const u = req.user!;
-  const { from, to } = req.query as Record<string, string>;
-  if (!from || !to) throw err(400, 'from and to dates are required');
+  const range = validateDateRange(req.query.from, req.query.to);
+  if ('error' in range) throw err(400, range.error);
 
-  const [sales, bookingRev, reservationRev, expenseTotal] = await Promise.all([
-    q(`select coalesce(sum(case when status='PAID' then total else amount_paid end) filter (where status <> 'CANCELLED'),0)::float as total,
-              count(*) filter (where status='PAID')::int as count
-       from orders
-       where business_id=$1
-         and (coalesce(paid_at, created_at) ${TZ})::date between $2 and $3`,
-      [u.businessId, from, to]),
-    q(`select coalesce(sum(amount),0)::float as total
-       from bookings
-       where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
-         and (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date between $2 and $3`,
-      [u.businessId, from, to]),
-    q(`select coalesce(sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end),0)::float as total
-       from reservation_orders
-       where business_id=$1 and status <> 'CANCELLED'
-         and (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date between $2 and $3`,
-      [u.businessId, from, to]),
-    q(`select coalesce(sum(amount) filter (where status='APPROVED'),0)::float as total,
-              coalesce(sum(amount) filter (where status='PENDING'),0)::float as pending
-       from expenses
-       where business_id=$1 and expense_date between $2 and $3`,
-      [u.businessId, from, to]),
+  const [rev, exp] = await Promise.all([
+    queryDailyRevenue(u.businessId!, range.from, range.to, true),
+    queryDailyExpenses(u.businessId!, range.from, range.to),
   ]);
 
-  const revenue  = sales.rows[0].total + bookingRev.rows[0].total + reservationRev.rows[0].total;
-  const expenses = expenseTotal.rows[0].total;
   res.json({
-    from, to,
-    salesRevenue:       sales.rows[0].total,
-    salesCount:         sales.rows[0].count,
-    bookingRevenue:     bookingRev.rows[0].total,
-    reservationRevenue: reservationRev.rows[0].total,
-    totalRevenue:       revenue,
-    totalExpenses:      expenses,
-    pendingExpenses:    expenseTotal.rows[0].pending,
-    grossProfit:        revenue - expenses,
+    from: range.from,
+    to: range.to,
+    salesRevenue:       rev.totals.orders,
+    salesCount:         rev.totals.order_count,
+    bookingRevenue:     rev.totals.bookings,
+    reservationRevenue: rev.totals.reservations + rev.totals.captain,
+    totalRevenue:       rev.totals.total,
+    totalExpenses:      exp.totals.approved,
+    pendingExpenses:    exp.totals.pending,
+    grossProfit:        rev.totals.total - exp.totals.approved,
   });
 }));
 
-/** Daily breakdown: revenue per day */
+/** Daily breakdown: revenue + expenses per day (reuses shared finance queries) */
 r.get('/daily', h(async (req, res) => {
   const u = req.user!;
-  const { from, to } = req.query as Record<string, string>;
-  if (!from || !to) throw err(400, 'from and to dates are required');
+  const range = validateDateRange(req.query.from, req.query.to);
+  if ('error' in range) throw err(400, range.error);
 
-  const [orders, expenses] = await Promise.all([
-    q(`select day::text as day, coalesce(sum(revenue),0)::float as revenue, coalesce(sum(orders),0)::int as orders
-       from (
-         select (paid_at ${TZ})::date as day, sum(total) as revenue, count(*) as orders
-         from orders
-         where business_id=$1 and status='PAID'
-           and (paid_at ${TZ})::date between $2 and $3
-         group by 1
-         union all
-         select (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date as day, sum(amount) as revenue, count(*) as orders
-         from bookings
-         where business_id=$1 and status in ('CHECKED_IN','CHECKED_OUT')
-           and (coalesce(checked_out_at, checked_in_at, created_at) ${TZ})::date between $2 and $3
-         group by 1
-         union all
-         select (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date as day,
-                sum(case when status in ('APPROVED','CONFIRMED') then greatest(total, advance_paid + remaining_paid) else advance_paid + remaining_paid end) as revenue,
-                count(*) as orders
-         from reservation_orders
-         where business_id=$1 and status <> 'CANCELLED'
-           and (status in ('APPROVED','CONFIRMED') or (advance_paid + remaining_paid) > 0)
-           and (coalesce(approved_at, fully_paid_at, created_at) ${TZ})::date between $2 and $3
-         group by 1
-       ) t group by day order by day`,
-      [u.businessId, from, to]),
-    q(`select expense_date::text as day, coalesce(sum(amount),0)::float as expenses
-       from expenses
-       where business_id=$1 and status='APPROVED' and expense_date between $2 and $3
-       group by 1 order by 1`,
-      [u.businessId, from, to]),
+  const [rev, exp] = await Promise.all([
+    queryDailyRevenue(u.businessId!, range.from, range.to, true),
+    queryDailyExpenses(u.businessId!, range.from, range.to),
   ]);
-  res.json({ orders: orders.rows, expenses: expenses.rows });
+
+  res.json({
+    orders: rev.days
+      .filter((d) => d.total > 0)
+      .map((d) => ({
+        day: d.day,
+        orders_rev: d.orders,
+        bookings_rev: d.bookings,
+        reservations_rev: d.reservations + d.captain,
+        revenue: d.total,
+        orders: d.order_count,
+      })),
+    expenses: exp.days
+      .filter((d) => d.approved > 0 || d.pending > 0)
+      .map((d) => ({ day: d.day, expenses: d.approved, pending: d.pending })),
+  });
 }));
 
 /** Payment reconciliation: payments by method */
@@ -175,14 +134,14 @@ r.get('/stock-movements', h(async (req, res) => {
               u.name as created_by_name
        from stock_movements sm left join users u on u.id=sm.created_by
        where sm.business_id=$1
-         and sm.created_at::date between $2 and $3 ${extra}
+         and (sm.created_at ${TZ})::date between $2 and $3 ${extra}
        order by sm.created_at desc
        limit $${params.length + 1} offset $${params.length + 2}`,
       [...params, limit, offset]),
     q(`select count(*)::int as total
        from stock_movements sm
        where sm.business_id=$1
-         and sm.created_at::date between $2 and $3 ${extra}`,
+         and (sm.created_at ${TZ})::date between $2 and $3 ${extra}`,
       params),
   ]);
   res.json({ data: rows, total: countRows[0].total, page, limit });
@@ -250,8 +209,8 @@ r.get('/audit', h(async (req, res) => {
   const { from, to, entity, userId } = req.query as Record<string, string>;
   const params: any[] = [u.businessId];
   const filters: string[] = [];
-  if (from)   { params.push(from);   filters.push(`created_at::date >= $${params.length}`); }
-  if (to)     { params.push(to);     filters.push(`created_at::date <= $${params.length}`); }
+  if (from)   { params.push(from);   filters.push(`(created_at ${TZ})::date >= $${params.length}`); }
+  if (to)     { params.push(to);     filters.push(`(created_at ${TZ})::date <= $${params.length}`); }
   if (entity) { params.push(entity); filters.push(`entity = $${params.length}`); }
   if (userId) { params.push(userId); filters.push(`user_id = $${params.length}`); }
   const where = filters.length ? 'and ' + filters.join(' and ') : '';

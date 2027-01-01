@@ -13,19 +13,18 @@ const TICKET_COLS = `
   ${fmt('dt.served_at')} as served_at,
   o.number as order_number, o.table_no, o.customer`;
 
-/** Kitchen dashboard: tickets grouped by status */
+/** Kitchen dashboard: kitchen/food tickets only (bar drink orders stay in Sales) */
 r.get('/tickets', h(async (req, res) => {
   const { department } = req.query as { department?: string };
-  const deptFilter = department ? 'and dt.department=$2' : '';
-  const params: any[] = department ? [req.user!.businessId, department] : [req.user!.businessId];
+  const targetDept = department === 'BAR' && req.user!.role === 'MANAGER' ? 'BAR' : 'KITCHEN';
 
   const { rows } = await q(
     `select ${TICKET_COLS}
      from department_tickets dt join orders o on o.id=dt.order_id
-     where dt.business_id=$1 ${deptFilter}
+     where dt.business_id=$1 and dt.department=$2
        and dt.status not in ('SERVED','CANCELLED')
      order by dt.created_at asc`,
-    params);
+    [req.user!.businessId, targetDept]);
 
   // Attach items to each ticket
   const ids = rows.map((t: any) => t.id);
@@ -50,7 +49,7 @@ r.get('/tickets/history', h(async (req, res) => {
   const { rows } = await q(
     `select ${TICKET_COLS}
      from department_tickets dt join orders o on o.id=dt.order_id
-     where dt.business_id=$1 and dt.status in ('SERVED','CANCELLED')
+     where dt.business_id=$1 and dt.department='KITCHEN' and dt.status in ('SERVED','CANCELLED')
      order by dt.created_at desc limit 100`,
     [req.user!.businessId]);
   res.json(rows);

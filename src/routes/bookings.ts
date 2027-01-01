@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { q, tx, audit, fmt } from '../db';
+import { q, tx, audit, fmt, notify } from '../db';
 import { allow, err, h } from '../auth';
 
 const r = Router();
@@ -151,6 +151,14 @@ r.post('/', h(async (req, res) => {
     await audit(c, { businessId: u.businessId, userId: u.id, userName: u.name,
       action: 'CREATE', entity: 'booking', entityId: rows[0].id,
       detail: { room: resolvedRoom, checkIn, checkOut, guest: guestName } });
+    if (u.role !== 'MANAGER') {
+      await notify(c, {
+        businessId: u.businessId, type: 'BOOKING',
+        title: `New booking — ${resolvedRoom}`,
+        body: `${u.name} booked ${guestName} in ${resolvedRoom} (${checkIn} → ${checkOut}).`,
+        referenceId: rows[0].id, createdBy: u.id, createdByName: u.name, targetRole: 'MANAGER',
+      });
+    }
   });
 
   res.status(201).json({ ok: true });

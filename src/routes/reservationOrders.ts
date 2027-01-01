@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { randomUUID } from 'crypto';
-import { q, tx, fmt } from '../db';
+import { q, tx, fmt, notify } from '../db';
 import { allow, err, h } from '../auth';
 
 const r = Router();
@@ -69,14 +69,22 @@ r.post('/', h(async (req, res) => {
   if (type === 'RESERVATION') {
     const id = randomUUID();
     await tx(async (c) => {
-      await c.query(
+      const { rows } = await c.query(
         `insert into reservation_orders(id,business_id,created_by,number,nbr,reservation_date,guest_name,guest_surname,guest_phone,activity,total,advance_paid,payment_method,payment_ref,notes,fully_paid_at,order_type)
-         values($1,$2,$3,'RES-'||lpad(nextval('reservation_seq')::text,5,'0'),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+         values($1,$2,$3,'RES-'||lpad(nextval('reservation_seq')::text,5,'0'),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         returning number`,
         [id, u.businessId, u.id, nbr || null, reservationDate, guestName, guestSurname || null, guestPhone || null,
          activity || null, Number(advancePaid) || 0, Number(advancePaid) || 0,
          advancePaid > 0 ? (paymentMethod || null) : null,
          advancePaid > 0 ? (paymentRef || null) : null,
          notes || null, null, type]);
+      const targetRole = u.role === 'MANAGER' ? 'RECEPTION' : 'MANAGER';
+      await notify(c, {
+        businessId: u.businessId, type: 'RESERVATION',
+        title: `New reservation ${rows[0].number}`,
+        body: `${u.name} created a reservation for ${guestName} on ${reservationDate}${activity ? ` (${activity})` : ''}.`,
+        referenceId: id, createdBy: u.id, createdByName: u.name, targetRole,
+      });
     });
     return res.status(201).json({ id });
   }
@@ -110,9 +118,10 @@ r.post('/', h(async (req, res) => {
   const id = randomUUID();
 
   await tx(async (c) => {
-    await c.query(
+    const { rows } = await c.query(
       `insert into reservation_orders(id,business_id,created_by,number,nbr,reservation_date,guest_name,guest_surname,guest_phone,activity,total,advance_paid,payment_method,payment_ref,notes,fully_paid_at,order_type)
-       values($1,$2,$3,'RES-'||lpad(nextval('reservation_seq')::text,5,'0'),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+       values($1,$2,$3,'RES-'||lpad(nextval('reservation_seq')::text,5,'0'),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+       returning number`,
       [id, u.businessId, u.id, nbr || null, reservationDate, guestName, guestSurname || null, guestPhone || null,
        activity || null, total, advance,
        advance > 0 ? (paymentMethod || null) : null,
@@ -124,6 +133,25 @@ r.post('/', h(async (req, res) => {
       await c.query(
         'insert into reservation_order_items(reservation_id,item_id,name,qty,unit_price) values($1,$2,$3,$4,$5)',
         [id, l.itemId, l.name, l.qty, l.price]);
+
+    if (type === 'CAPTAIN') {
+      const num = rows[0].number;
+      const summary = lines.map((l) => `${l.qty}x ${l.name}`).join(', ');
+      await notify(c, {
+        businessId: u.businessId, type: 'CAPTAIN_ORDER',
+        title: `New captain order ${num}`,
+        body: `From ${u.name} for ${guestName}: ${summary} — ${Math.round(total).toLocaleString()} RWF. Approve or mark ready.`,
+        referenceId: id, createdBy: u.id, createdByName: u.name, targetRole: 'KITCHEN',
+      });
+      if (u.role !== 'MANAGER') {
+        await notify(c, {
+          businessId: u.businessId, type: 'CAPTAIN_ORDER',
+          title: `New captain order ${num}`,
+          body: `${u.name} sent captain order ${num} for ${guestName} to Kitchen (${Math.round(total).toLocaleString()} RWF).`,
+          referenceId: id, createdBy: u.id, createdByName: u.name, targetRole: 'MANAGER',
+        });
+      }
+    }
   });
   res.status(201).json({ id });
 }));
@@ -145,6 +173,13 @@ r.post('/:id/add-items', h(async (req, res) => {
       await c.query('insert into reservation_order_items(reservation_id,item_id,name,qty,unit_price) values($1,$2,$3,$4,$5)', [ro.id, null, i.name.trim(), qty, price]);
     }
     await c.query('update reservation_orders set total=total+$1 where id=$2', [extra, ro.id]);
+    const summary = items.map((i: any) => `${Math.floor(Number(i.qty))}x ${i.name.trim()}`).join(', ');
+    await notify(c, {
+      businessId: u.businessId, type: 'CAPTAIN_ORDER',
+      title: `Items added to ${ro.number}`,
+      body: `${u.name} added to ${ro.number} (${ro.guest_name}): ${summary}.`,
+      referenceId: ro.id, createdBy: u.id, createdByName: u.name, targetRole: 'KITCHEN',
+    });
   });
   res.json({ ok: true });
 }));
@@ -188,20 +223,19 @@ r.delete('/:id', allow('MANAGER', 'SALES'), h(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// Kitchen: notify sales that a captain order is ready for pickup
-r.post('/:id/notify-ready', allow('KITCHEN'), h(async (req, res) => {
+// Kitchen or Manager: notify sales that a captain order is ready for pickup
+r.post('/:id/notify-ready', allow('KITCHEN', 'MANAGER'), h(async (req, res) => {
   const u = req.user!;
   const ro = (await q(
     `select number, guest_name from reservation_orders where id=$1 and business_id=$2 and order_type='CAPTAIN'`,
     [req.params.id, u.businessId])).rows[0];
   if (!ro) throw err(404, 'Captain order not found');
-  await q(
-    `insert into notifications(business_id,type,title,body,reference_id,created_by,created_by_name,target_role)
-     values($1,'ORDER_READY',$2,$3,$4,$5,$6,'SALES')`,
-    [u.businessId,
-     `Order ${ro.number} is ready`,
-     `Captain order ${ro.number} for ${ro.guest_name} is ready for pickup.`,
-     req.params.id, u.id, u.name]);
+  await notify({ query: q }, {
+    businessId: u.businessId, type: 'ORDER_READY',
+    title: `Order ${ro.number} is ready`,
+    body: `Captain order ${ro.number} for ${ro.guest_name} is ready for pickup (${u.name}).`,
+    referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'SALES',
+  });
   res.json({ ok: true });
 }));
 
@@ -241,23 +275,75 @@ r.patch('/:id', allow('MANAGER', 'RECEPTION'), h(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// Manager approves a reservation
-r.post('/:id/approve', allow('MANAGER'), h(async (req, res) => {
-  const { rowCount } = await q(
-    `update reservation_orders set status='APPROVED', approved_by=$1, approved_at=now()
-     where id=$2 and business_id=$3 and status='PENDING'`,
-    [req.user!.id, req.params.id, req.user!.businessId]);
-  if (!rowCount) throw err(400, 'Reservation not found or already processed');
+// Manager approves reservations or captain orders; Kitchen can approve captain orders
+r.post('/:id/approve', allow('MANAGER', 'KITCHEN'), h(async (req, res) => {
+  const u = req.user!;
+  const typeClause = u.role === 'KITCHEN' ? `and order_type='CAPTAIN'` : '';
+  await tx(async (c) => {
+    const { rows, rowCount } = await c.query(
+      `update reservation_orders set status='APPROVED', approved_by=$1, approved_at=now()
+       where id=$2 and business_id=$3 and status='PENDING' ${typeClause}
+       returning number, guest_name, order_type`,
+      [u.id, req.params.id, u.businessId]);
+    if (!rowCount) throw err(400, 'Order not found or already processed');
+    const ro = rows[0];
+    if (ro.order_type === 'CAPTAIN') {
+      await notify(c, {
+        businessId: u.businessId, type: 'CAPTAIN_APPROVED',
+        title: `Order ${ro.number} approved`,
+        body: `Captain order ${ro.number} for ${ro.guest_name} was approved by ${u.name}.`,
+        referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'SALES',
+      });
+      if (u.role === 'KITCHEN') {
+        await notify(c, {
+          businessId: u.businessId, type: 'CAPTAIN_APPROVED',
+          title: `Kitchen approved ${ro.number}`,
+          body: `${u.name} approved captain order ${ro.number} for ${ro.guest_name}.`,
+          referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'MANAGER',
+        });
+      }
+    } else {
+      await notify(c, {
+        businessId: u.businessId, type: 'RESERVATION',
+        title: `Reservation ${ro.number} approved`,
+        body: `Reservation ${ro.number} for ${ro.guest_name} was approved by ${u.name}.`,
+        referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'RECEPTION',
+      });
+    }
+  });
   res.json({ ok: true });
 }));
 
 // Cancel
 r.post('/:id/cancel', h(async (req, res) => {
-  const { rowCount } = await q(
-    `update reservation_orders set status='CANCELLED'
-     where id=$1 and business_id=$2 and status in ('PENDING','APPROVED')`,
-    [req.params.id, req.user!.businessId]);
-  if (!rowCount) throw err(400, 'Cannot cancel this reservation');
+  const u = req.user!;
+  await tx(async (c) => {
+    const { rows, rowCount } = await c.query(
+      `update reservation_orders set status='CANCELLED'
+       where id=$1 and business_id=$2 and status in ('PENDING','APPROVED')
+       returning number, guest_name, order_type`,
+      [req.params.id, u.businessId]);
+    if (!rowCount) throw err(400, 'Cannot cancel this reservation');
+    const ro = rows[0];
+    if (ro.order_type === 'CAPTAIN') {
+      if (u.role !== 'KITCHEN') {
+        await notify(c, {
+          businessId: u.businessId, type: 'CAPTAIN_CANCELLED',
+          title: `Order ${ro.number} cancelled`,
+          body: `${u.name} cancelled captain order ${ro.number} for ${ro.guest_name}.`,
+          referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'KITCHEN',
+        });
+      }
+      if (u.role !== 'SALES') {
+        await notify(c, {
+          businessId: u.businessId, type: 'CAPTAIN_CANCELLED',
+          title: `Order ${ro.number} cancelled`,
+          body: `${u.name} cancelled captain order ${ro.number} for ${ro.guest_name}.`,
+          referenceId: req.params.id, createdBy: u.id, createdByName: u.name, targetRole: 'SALES',
+        });
+      }
+    }
+  });
   res.json({ ok: true });
 }));
 

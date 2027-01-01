@@ -1,10 +1,29 @@
 import { Router } from 'express';
 import { q, TODAY, fmt } from '../db';
 import { h } from '../auth';
+import { TZ, getKigaliCalendar, queryDailyExpenses, queryDailyRevenue, validateDateRange } from '../finance';
 
 const r = Router();
 
-const TZ = `at time zone 'Africa/Kigali'`;
+r.get('/revenue', h(async (req, res) => {
+  const u = req.user!;
+  if (u.role !== 'MANAGER' && u.role !== 'SALES') {
+    return res.status(403).json({ error: 'Not allowed' });
+  }
+  const range = validateDateRange(req.query.from, req.query.to);
+  if ('error' in range) return res.status(400).json({ error: range.error });
+  res.json(await queryDailyRevenue(u.businessId!, range.from, range.to, u.role === 'MANAGER'));
+}));
+
+r.get('/expenses', h(async (req, res) => {
+  const u = req.user!;
+  if (u.role !== 'MANAGER') {
+    return res.status(403).json({ error: 'Not allowed' });
+  }
+  const range = validateDateRange(req.query.from, req.query.to);
+  if ('error' in range) return res.status(400).json({ error: range.error });
+  res.json(await queryDailyExpenses(u.businessId!, range.from, range.to));
+}));
 
 r.get('/', h(async (req, res) => {
   const u = req.user!;
@@ -12,11 +31,14 @@ r.get('/', h(async (req, res) => {
   // ── SYSTEM_ADMIN ────────────────────────────────────────────────────────────
   if (u.role === 'SYSTEM_ADMIN') {
     const s = (await q(
-      `select count(*) filter (where role='MANAGER')::int m,
-              count(*) filter (where role='MANAGER' and active)::int am,
-              count(*) filter (where role in ('RECEPTION','SALES'))::int e from users`)).rows[0];
+      `select count(*) filter (where role='MANAGER')::int as m,
+              count(*) filter (where role='MANAGER' and active)::int as am,
+              count(*) filter (where role='MANAGER' and not active)::int as um
+       from users`)).rows[0];
     return res.json({ stats: [
-      { label: 'Managers', value: s.m }, { label: 'Active managers', value: s.am }, { label: 'Employees', value: s.e },
+      { label: 'Total managers', value: s.m },
+      { label: 'Paid / Active', value: s.am },
+      { label: 'Unpaid', value: s.um },
     ] });
   }
 
@@ -24,6 +46,13 @@ r.get('/', h(async (req, res) => {
 
   // ── KITCHEN ─────────────────────────────────────────────────────────────────
   if (u.role === 'KITCHEN') {
+    const cap = (await q(`
+      select
+        count(*) filter (where ${TODAY('created_at')})::int as today,
+        count(*) filter (where status='PENDING')::int as pending,
+        count(*) filter (where status in ('APPROVED','CONFIRMED'))::int as approved,
+        count(*) filter (where status <> 'CANCELLED')::int as total
+      from reservation_orders where business_id=$1 and order_type='CAPTAIN'`, [b])).rows[0];
     const tk = (await q(`
       select
         count(*) filter (where ${TODAY('created_at')})::int as today,
@@ -33,6 +62,12 @@ r.get('/', h(async (req, res) => {
       from department_tickets where business_id=$1 and department='KITCHEN'`, [b])).rows[0];
     const lowStock = (await q(`select name, stocked-sold as remaining from inventory
       where business_id=$1 and department='KITCHEN' and (stocked-sold) <= min_stock_level order by 2 limit 8`, [b])).rows;
+    const recentCaptainOrders = (await q(`
+      select id, number, guest_name, reservation_date::text, activity, status,
+             total::float as total, ${fmt('created_at')} as created_at
+      from reservation_orders
+      where business_id=$1 and order_type='CAPTAIN' and status <> 'CANCELLED'
+      order by created_at desc limit 8`, [b])).rows;
     const recentTickets = (await q(`
       select dt.id, o.number, dt.status, dt.created_at,
              ${fmt('dt.created_at')} as created_at_fmt,
@@ -45,12 +80,13 @@ r.get('/', h(async (req, res) => {
       order by dt.created_at desc limit 8`, [b])).rows;
     return res.json({
       stats: [
-        { label: 'Tickets today', value: tk.today },
-        { label: 'Active tickets', value: tk.active },
-        { label: 'Ready to serve', value: tk.ready },
-        { label: 'Total tickets', value: tk.total },
+        { label: 'Captain orders today', value: cap.today },
+        { label: 'Pending captain', value: cap.pending },
+        { label: 'Approved captain', value: cap.approved },
+        { label: 'Food tickets active', value: tk.active },
       ],
       lowStock,
+      recentCaptainOrders,
       recentTickets,
     });
   }
@@ -163,13 +199,23 @@ r.get('/', h(async (req, res) => {
     captainStats = cs;
   }
 
+  // Current day and week (Mon–Sun) in Africa/Kigali
+  const cal = await getKigaliCalendar();
+  const [weeklyRevenue, weeklyExpenses] = await Promise.all([
+    queryDailyRevenue(b!, cal.week_start, cal.week_end, u.role === 'MANAGER'),
+    u.role === 'MANAGER' ? queryDailyExpenses(b!, cal.week_start, cal.week_end) : Promise.resolve(null),
+  ]);
+  const todayRevRow = weeklyRevenue.days.find((d) => d.day === cal.today_date);
+  const todayDailyTotal = todayRevRow?.total ?? 0;
+
   const stats: any[] = [
-    { label: 'Sales today', value: today.total, money: true },
+    { label: 'Revenue today', value: todayDailyTotal, money: true },
+    { label: 'This week', value: weeklyRevenue.totals.total, money: true },
     { label: 'All-time bar revenue', value: allTime.total + captainStats.paid, money: true },
     { label: 'Paid orders today', value: today.count },
-    { label: 'Total paid orders', value: allTime.count },
     { label: 'Pending orders', value: pending },
     ...(u.role === 'SALES' ? [
+      { label: 'Total paid orders', value: allTime.count },
       { label: 'Captain orders', value: captainStats.total },
       { label: 'Pending captain', value: captainStats.pending },
       { label: 'Approved captain', value: captainStats.approved },
@@ -236,6 +282,10 @@ r.get('/', h(async (req, res) => {
       join orders o on o.id = oi.order_id
       where o.business_id=$1 and o.status='PAID'
         and coalesce(oi.cancelled, false) = false
+        and (
+          exists (select 1 from inventory inv where inv.business_id = o.business_id and lower(inv.name) = lower(oi.name))
+          or exists (select 1 from menu_items mi where mi.business_id = o.business_id and lower(mi.name) = lower(oi.name))
+        )
       group by oi.name order by sum(oi.qty) desc limit 8`, [b])).rows;
 
     lowStock = (await q(`select name, stocked-sold as remaining from inventory
@@ -301,11 +351,12 @@ r.get('/', h(async (req, res) => {
       order by e.created_at desc limit 6`, [b])).rows;
 
     stats[0] = { label: 'Revenue today', value: todayTotal, money: true };
-    stats[1] = { label: 'All-time revenue', value: combinedRevenue, money: true };
-    stats[2] = { label: 'Paid orders today', value: today.count };
-    stats[3] = { label: 'Total paid orders', value: allTime.count };
+    stats[1] = { label: 'This week', value: weeklyRevenue.totals.total, money: true };
+    stats[2] = { label: 'All-time revenue', value: combinedRevenue, money: true };
+    stats[3] = { label: 'Paid orders today', value: today.count };
     stats[4] = { label: 'Pending orders', value: pending };
     stats.push(
+      { label: 'Total paid orders', value: allTime.count },
       { label: 'Reports to review', value: toReview + barToReview },
       { label: 'Active staff', value: staff },
       { label: 'Guests in house', value: bookingStats.in_house },
@@ -317,10 +368,11 @@ r.get('/', h(async (req, res) => {
       { label: 'Reservations revenue', value: resStat.res_revenue, money: true },
       { label: 'Booking balance due', value: bookingStats.booking_outstanding, money: true },
       { label: 'Captain orders value', value: resStat.captain_revenue + resStat.pending_captain_value, money: true },
+      { label: 'Expenses this week', value: weeklyExpenses?.totals.approved ?? 0, money: true },
     );
   }
 
-  res.json({ stats, byMethod, recent, recentCaptainOrders, lowStock, revenueChart, recentBookings, recentReservations, bookingStats, topItems, recentExpenses, recentRequisitions });
+  res.json({ stats, todayDate: cal.today_date, weeklyRevenue, weeklyExpenses, byMethod, recent, recentCaptainOrders, lowStock, revenueChart, recentBookings, recentReservations, bookingStats, topItems, recentExpenses, recentRequisitions });
 }));
 
 export default r;

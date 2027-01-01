@@ -6,8 +6,8 @@ export const pool = new Pool({
   connectionString: process.env.DATABASE_URL?.replace('sslmode=require', 'sslmode=verify-full'),
   ssl: { rejectUnauthorized: false },
   connectionTimeoutMillis: 10000,
-  idleTimeoutMillis: 10000,
-  max: 3,
+  idleTimeoutMillis: 30000,
+  max: 10,
 });
 
 // Retry on transient DNS/connection errors (Neon cold starts)
@@ -53,13 +53,38 @@ export async function tx<T>(fn: (c: PoolClient) => Promise<T>): Promise<T> {
 }
 
 export async function audit(
+  _c: { query: Function },
+  _opts: { businessId: string | null; userId: string; userName: string; action: string; entity: string; entityId?: string; detail?: object }
+) {
+  // Audit logging disabled to keep database storage lean
+}
+
+export async function notify(
   c: { query: Function },
-  opts: { businessId: string | null; userId: string; userName: string; action: string; entity: string; entityId?: string; detail?: object }
+  opts: {
+    businessId: string | null;
+    type: string;
+    title: string;
+    body: string;
+    referenceId?: string | null;
+    createdBy?: string | null;
+    createdByName?: string | null;
+    targetRole: 'MANAGER' | 'RECEPTION' | 'SALES' | 'KITCHEN' | 'STORE_MANAGER';
+  }
 ) {
   await c.query(
-    `insert into audit_logs(business_id,user_id,user_name,action,entity,entity_id,detail)
-     values($1,$2,$3,$4,$5,$6,$7)`,
-    [opts.businessId, opts.userId, opts.userName, opts.action, opts.entity, opts.entityId ?? null, opts.detail ? JSON.stringify(opts.detail) : null]
+    `insert into notifications(business_id,type,title,body,reference_id,created_by,created_by_name,target_role)
+     values($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      opts.businessId,
+      opts.type,
+      opts.title,
+      opts.body,
+      opts.referenceId ?? null,
+      opts.createdBy ?? null,
+      opts.createdByName ?? null,
+      opts.targetRole,
+    ]
   );
 }
 
@@ -171,6 +196,7 @@ export async function init() {
   for (const sql of alterCols) await q(sql);
 
   await q(`alter table reports add column if not exists opened_at timestamptz`);
+  await q(`alter table reports add column if not exists submitted_by text`);
   await q(`
     do $$ begin
       alter table reports drop constraint if exists reports_status_check;
@@ -180,6 +206,7 @@ export async function init() {
     end $$
   `);
   await q(`alter table bar_reports add column if not exists opened_at timestamptz`);
+  await q(`alter table bar_reports add column if not exists submitted_by text`);
   await q(`alter table bar_reports add column if not exists kitchen_sales numeric(14,2) not null default 0`);
   await q(`alter table bar_reports add column if not exists cash_in_hand numeric(14,2) not null default 0`);
   await q(`alter table bar_reports add column if not exists momo_paid numeric(14,2) not null default 0`);
@@ -439,6 +466,10 @@ export async function init() {
   await q(`create index if not exists idx_expenses_business_date on expenses(business_id, expense_date desc)`);
   await q(`create index if not exists idx_expenses_created_by on expenses(created_by)`);
   await q(`create index if not exists idx_expenses_status on expenses(business_id, status)`);
+  await q(`create index if not exists idx_orders_biz_status_paid on orders(business_id, status, paid_at desc)`);
+  await q(`create index if not exists idx_bookings_biz_status on bookings(business_id, status)`);
+  await q(`create index if not exists idx_res_orders_biz_type on reservation_orders(business_id, order_type, status)`);
+  await q(`create index if not exists idx_notifications_biz_role on notifications(business_id, target_role, created_at desc)`);
 
   // ── Audit logs ───────────────────────────────────────────────────────────
   await q(`create table if not exists audit_logs(

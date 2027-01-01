@@ -10,28 +10,31 @@ const r = Router();
 r.post('/login', h(async (req, res) => {
   const { email, password, portal } = req.body || {};
   const u = (await q(`
-    select u.*, m.business_name as biz_name, m.business_phone as biz_phone, m.business_address as biz_address
+    select u.*, m.business_name as biz_name, m.business_phone as biz_phone, m.business_address as biz_address, m.active as biz_active
     from users u
     left join users m on m.business_id = u.business_id and m.role = 'MANAGER'
     where lower(u.email)=lower($1) limit 1`, [email || ''])).rows[0];
-  if (!u || !u.active || !(await bcrypt.compare(password || '', u.password_hash)))
+  const canLogin = u && (u.role === 'MANAGER' || u.active);
+  if (!canLogin || !(await bcrypt.compare(password || '', u.password_hash)))
     throw err(401, 'Wrong email or password');
   const isAdmin = u.role === 'SYSTEM_ADMIN';
   if ((portal === 'admin') !== isAdmin)
     throw err(403, isAdmin ? 'This is a System Admin account. Use the System Admin tab.' : 'Use the Staff tab to log in.');
-  const user = { id: u.id, name: u.name, email: u.email, role: u.role, businessId: u.business_id, businessName: u.biz_name ?? u.business_name ?? null, businessPhone: u.biz_phone ?? u.business_phone ?? null, businessAddress: u.biz_address ?? u.business_address ?? null };
+  const subscriptionActive = isAdmin ? true : (u.role === 'MANAGER' ? u.active : (u.biz_active ?? true));
+  const user = { id: u.id, name: u.name, email: u.email, role: u.role, businessId: u.business_id, businessName: u.biz_name ?? u.business_name ?? null, businessPhone: u.biz_phone ?? u.business_phone ?? null, businessAddress: u.biz_address ?? u.business_address ?? null, subscriptionActive };
   res.json({ token: sign({ id: u.id, role: u.role, businessId: u.business_id, name: u.name }), user });
 }));
 
 r.get('/me', auth, h(async (req, res) => {
   const u = (await q(`
     select u.id, u.name, u.email, u.role, u.business_id, u.active,
-           m.business_name as biz_name, m.business_phone as biz_phone, m.business_address as biz_address
+           m.business_name as biz_name, m.business_phone as biz_phone, m.business_address as biz_address, m.active as biz_active
     from users u
     left join users m on m.business_id = u.business_id and m.role = 'MANAGER'
     where u.id=$1 limit 1`, [req.user!.id])).rows[0];
-  if (!u || !u.active) throw err(401, 'Please log in again');
-  res.json({ id: u.id, name: u.name, email: u.email, role: u.role, businessId: u.business_id, businessName: u.biz_name ?? null, businessPhone: u.biz_phone ?? null, businessAddress: u.biz_address ?? null });
+  if (!u || (u.role !== 'MANAGER' && !u.active)) throw err(401, 'Please log in again');
+  const subscriptionActive = u.role === 'SYSTEM_ADMIN' ? true : (u.role === 'MANAGER' ? u.active : (u.biz_active ?? true));
+  res.json({ id: u.id, name: u.name, email: u.email, role: u.role, businessId: u.business_id, businessName: u.biz_name ?? null, businessPhone: u.biz_phone ?? null, businessAddress: u.biz_address ?? null, subscriptionActive });
 }));
 
 // Send a reset link — always responds with 200 to avoid email enumeration

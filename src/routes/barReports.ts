@@ -1,15 +1,36 @@
 import { Router } from 'express';
-import { q, tx, fmt } from '../db';
+import { q, tx, fmt, notify } from '../db';
 import { allow, err, h } from '../auth';
 
 const r = Router();
 
-// Bar inventory — only BAR department items, grouped by category
+// Bar inventory — only BAR department items, grouped by category, with auto opening/added from previous report + stock movements
 r.get('/inventory', allow('SALES', 'MANAGER'), h(async (req, res) => {
   const { rows } = await q(
-    `select id, name, category, unit_price::float as unit_price, stocked, sold,
-            (stocked - sold) as remaining
-     from inventory where business_id=$1 and department='BAR' order by category, name`,
+    `select i.id, i.name, i.category, i.unit_price::float as unit_price, i.stocked, i.sold,
+            (i.stocked - i.sold) as remaining,
+            coalesce(prev.closing_stock, (i.stocked - i.sold))::int as opening_stock,
+            coalesce((
+              select sum(sm.qty)::int
+              from stock_movements sm
+              where sm.business_id = i.business_id
+                and sm.inventory_item_id = i.id
+                and sm.movement_type = 'RECEIVED'
+                and prev.created_at is not null
+                and sm.created_at > prev.created_at
+            ), 0)::int as added_stock
+     from inventory i
+     left join lateral (
+       select brl.closing_stock, br.created_at
+       from bar_report_lines brl
+       join bar_reports br on br.id = brl.report_id
+       where br.business_id = i.business_id
+         and brl.item_id = i.id
+       order by br.report_date desc, br.created_at desc
+       limit 1
+     ) prev on true
+     where i.business_id=$1 and i.department='BAR'
+     order by i.category, i.name`,
     [req.user!.businessId]);
 
   const grouped: Record<string, typeof rows> = {};
@@ -31,7 +52,9 @@ r.get('/', allow('SALES', 'MANAGER'), h(async (req, res) => {
             ${fmt('br.created_at')} as created_at,
             ${fmt('br.reviewed_at')} as reviewed_at,
             ${fmt('br.opened_at')} as opened_at,
-            us.name as author_name, us.role as author_role
+            coalesce(nullif(br.submitted_by, ''), us.name) as author_name,
+            br.submitted_by,
+            us.role as author_role
      from bar_reports br join users us on us.id = br.author_id
      where br.business_id=$1 ${mine ? 'and br.author_id=$2' : ''}
      order by br.created_at desc limit 200`,
@@ -56,7 +79,9 @@ r.get('/:id', allow('SALES', 'MANAGER'), h(async (req, res) => {
             br.manager_note,
             ${fmt('br.created_at')} as created_at,
             ${fmt('br.reviewed_at')} as reviewed_at,
-            us.name as author_name, us.role as author_role
+            coalesce(nullif(br.submitted_by, ''), us.name) as author_name,
+            br.submitted_by,
+            us.role as author_role
      from bar_reports br join users us on us.id = br.author_id
      where br.id=$1 and br.business_id=$2 ${mine ? 'and br.author_id=$3' : ''}`,
     mine ? [req.params.id, u.businessId, u.id] : [req.params.id, u.businessId]
@@ -79,8 +104,10 @@ r.post('/', allow('SALES'), h(async (req, res) => {
   const {
     reportDate, lines, damages, damagesNote, credits, creditsNote,
     kitchenSales, cashInHand, momoPaid, momoBalance, totalDebit, debtors, expensesNote,
+    submittedBy,
   } = req.body || {};
   if (!Array.isArray(lines) || !lines.length) throw err(400, 'Add at least one item line');
+  const doneBy = typeof submittedBy === 'string' && submittedBy.trim() ? submittedBy.trim() : null;
 
   const totalSales = lines.reduce((sum: number, l: any) => {
     const stockOut = (Number(l.openingStock) + Number(l.addedStock)) - Number(l.closingStock);
@@ -93,15 +120,15 @@ r.post('/', allow('SALES'), h(async (req, res) => {
          business_id, author_id, report_date,
          damages, damages_note, credits, credits_note, total_sales,
          kitchen_sales, cash_in_hand, momo_paid, momo_balance, total_debit,
-         debtors, expenses_note
-       ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) returning id`,
+         debtors, expenses_note, submitted_by
+       ) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) returning id`,
       [u.businessId, u.id, reportDate || new Date().toISOString().slice(0, 10),
        Number(damages) || 0, damagesNote || null,
        Number(credits) || 0, creditsNote || null, totalSales,
        Number(kitchenSales) || 0,
        Number(cashInHand) || 0, Number(momoPaid) || 0,
        Number(momoBalance) || 0, Number(totalDebit) || 0,
-       debtors || null, expensesNote || null]);
+       debtors || null, expensesNote || null, doneBy]);
     const reportId = rows[0].id;
 
     for (const l of lines) {
@@ -116,16 +143,27 @@ r.post('/', allow('SALES'), h(async (req, res) => {
         [reportId, l.itemId || null, l.itemName, l.category,
          Number(l.unitPrice), openingStock, addedStock, closingStock]);
 
-      // Update inventory: reduce stocked by stockOut, record closing stock
-      if (l.itemId && stockOut > 0) {
+      // Sync inventory so (stocked - sold) equals closingStock, and log SOLD movement
+      if (l.itemId) {
         await c.query(
           `update inventory set
-             sold = sold + $1,
-             stocked = greatest(0, stocked - $1)
+             sold = greatest(0, stocked - $1)
            where id=$2 and business_id=$3`,
-          [stockOut, l.itemId, u.businessId]);
+          [closingStock, l.itemId, u.businessId]);
+        if (stockOut > 0) {
+          await c.query(
+            `insert into stock_movements(business_id,inventory_item_id,item_name,movement_type,qty,unit_cost,reference_id,reference_type,notes,created_by)
+             values($1,$2,$3,'SOLD',$4,$5,$6,'bar_report',$7,$8)`,
+            [u.businessId, l.itemId, l.itemName, stockOut, Number(l.unitPrice), reportId, `Bar report ${reportDate || ''}`, u.id]);
+        }
       }
     }
+    await notify(c, {
+      businessId: u.businessId, type: 'REPORT',
+      title: 'New bar report submitted',
+      body: `${doneBy || u.name} submitted the Bar Stock Control Form (Sales: ${Math.round(totalSales).toLocaleString()} RWF).`,
+      referenceId: reportId, createdBy: u.id, createdByName: doneBy || u.name, targetRole: 'MANAGER',
+    });
     res.status(201).json({ id: reportId });
   });
 }));
@@ -134,7 +172,7 @@ r.post('/', allow('SALES'), h(async (req, res) => {
 r.patch('/:id', allow('SALES'), h(async (req, res) => {
   const u = req.user!;
   const { reportDate, lines, damages, damagesNote, credits, creditsNote,
-    kitchenSales, cashInHand, momoPaid, momoBalance, totalDebit, debtors, expensesNote } = req.body || {};
+    kitchenSales, cashInHand, momoPaid, momoBalance, totalDebit, debtors, expensesNote, submittedBy } = req.body || {};
 
   const existing = (await q(
     `select status from bar_reports where id=$1 and business_id=$2 and author_id=$3`,
@@ -153,11 +191,13 @@ r.patch('/:id', allow('SALES'), h(async (req, res) => {
       `update bar_reports set
          report_date=$1, damages=$2, damages_note=$3, credits=$4, credits_note=$5,
          total_sales=$6, kitchen_sales=$7, cash_in_hand=$8, momo_paid=$9,
-         momo_balance=$10, total_debit=$11, debtors=$12, expenses_note=$13
-       where id=$14 and business_id=$15`,
+         momo_balance=$10, total_debit=$11, debtors=$12, expenses_note=$13,
+         submitted_by=coalesce($14, submitted_by)
+       where id=$15 and business_id=$16`,
       [reportDate, Number(damages)||0, damagesNote||null, Number(credits)||0, creditsNote||null,
        totalSales, Number(kitchenSales)||0, Number(cashInHand)||0, Number(momoPaid)||0,
        Number(momoBalance)||0, Number(totalDebit)||0, debtors||null, expensesNote||null,
+       typeof submittedBy === 'string' && submittedBy.trim() ? submittedBy.trim() : null,
        req.params.id, u.businessId]);
 
     await c.query(`delete from bar_report_lines where report_id=$1`, [req.params.id]);
@@ -199,11 +239,18 @@ r.post('/:id/open', allow('MANAGER'), h(async (req, res) => {
 
 // Manager reviews
 r.patch('/:id/review', allow('MANAGER'), h(async (req, res) => {
-  const { rowCount } = await q(
+  const { rows, rowCount } = await q(
     `update bar_reports set status='REVIEWED', manager_note=$1, reviewed_at=now()
-     where id=$2 and business_id=$3`,
+     where id=$2 and business_id=$3
+     returning report_date::text`,
     [req.body?.note || null, req.params.id, req.user!.businessId]);
   if (!rowCount) throw err(404, 'Report not found');
+  await notify({ query: q }, {
+    businessId: req.user!.businessId, type: 'REPORT_REVIEWED',
+    title: 'Bar report reviewed',
+    body: `${req.user!.name} reviewed your Bar Stock Control Form (${rows[0].report_date})${req.body?.note ? `: ${req.body.note}` : '.'}`,
+    referenceId: req.params.id, createdBy: req.user!.id, createdByName: req.user!.name, targetRole: 'SALES',
+  });
   res.json({ ok: true });
 }));
 
